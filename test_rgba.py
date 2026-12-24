@@ -24,3 +24,30 @@ class BatchContract(unittest.TestCase):
         for invalid in ((0, 0, b""), (-1, -1, bytes(4)), (2**64, 2, b"")):
             with self.assertRaises(ValueError):
                 compare_batch(invalid, [invalid])
+
+
+
+class StreamingBatchContract(unittest.TestCase):
+    def test_generator_is_counted_incrementally_and_rejects_late_invalid_frame(self):
+        from unittest.mock import patch
+        import rgba
+
+        reference = (1, 1, bytes(4))
+        original = rgba._count
+        calls = []
+
+        def count(left, right):
+            calls.append(1)
+            return original(left, right)
+
+        def frames():
+            yield reference
+            self.assertEqual(len(calls), 1)
+            yield (1, 1, bytes([1, 0, 0, 0]))
+            self.assertEqual(len(calls), 2)
+            yield (2, 1, bytes(8))
+
+        with patch.object(rgba, '_count', side_effect=count):
+            with self.assertRaises(ValueError):
+                rgba.compare_batch(reference, frames())
+        self.assertEqual(len(calls), 2)
