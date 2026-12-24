@@ -1,5 +1,8 @@
 """Exact comparisons of tightly packed, straight-alpha RGBA8 images."""
 
+from operator import ne
+from struct import calcsize
+
 MAX_PIXELS = 4096 * 4096
 MAX_BATCH = 32
 
@@ -26,5 +29,19 @@ def compare_batch(reference, candidates):
         if image[:2] != reference[:2]:
             raise ValueError("dimensions differ")
     pixels = reference[2]
-    return [sum(pixels[i:i+4] != data[i:i+4] for i in range(0, len(pixels), 4))
-            for _, _, data in batch]
+    return [_count(pixels, data) for _, _, data in batch]
+
+
+def _count(left, right):
+    if left == right:
+        return 0
+    if calcsize('I') != 4:
+        return sum(left[i:i+4] != right[i:i+4] for i in range(0, len(left), 4))
+    # Equality of four bytes is independent of native byte order.
+    a, b = memoryview(left).cast('I'), memoryview(right).cast('I')
+    total = 0
+    for i in range(0, len(left), 4096):
+        if left[i:i+4096] != right[i:i+4096]:
+            j = i // 4
+            total += sum(map(ne, a[j:j+1024], b[j:j+1024]))
+    return total
