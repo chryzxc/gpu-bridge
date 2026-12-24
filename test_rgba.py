@@ -51,3 +51,30 @@ class StreamingBatchContract(unittest.TestCase):
             with self.assertRaises(ValueError):
                 rgba.compare_batch(reference, frames())
         self.assertEqual(len(calls), 2)
+
+    def test_generated_frames_return_ordered_counts(self):
+        from rgba import compare_batch
+
+        ref = (1, 1, bytes(4))
+        frames = (image for image in (ref, (1, 1, bytes([1, 0, 0, 0])), ref))
+        self.assertEqual(compare_batch(ref, frames), [0, 1, 0])
+
+    def test_empty_and_oversized_generators_are_rejected(self):
+        from rgba import compare_batch
+
+        ref = (1, 1, bytes(4))
+        for count in (0, 33):
+            with self.subTest(count=count), self.assertRaises(ValueError):
+                compare_batch(ref, (ref for _ in range(count)))
+
+    def test_generator_failure_does_not_return_partial_results(self):
+        from rgba import compare_batch
+
+        ref = (1, 1, bytes(4))
+
+        def frames():
+            yield ref
+            raise RuntimeError('source failed')
+
+        with self.assertRaisesRegex(RuntimeError, 'source failed'):
+            compare_batch(ref, frames())

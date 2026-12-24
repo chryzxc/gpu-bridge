@@ -19,17 +19,24 @@ def _validate(image):
 
 
 def compare_batch(reference, candidates):
-    """Validate the entire batch before counting. Never copy image buffers."""
+    """Count an iterable incrementally; return results only after full validation."""
     _validate(reference)
-    if type(candidates) not in (tuple, list) or not 1 <= len(candidates) <= MAX_BATCH:
-        raise ValueError("expected 1 to 32 images")
-    batch = tuple(candidates)
-    for image in batch:
+    try:
+        images = iter(candidates)
+    except TypeError:
+        raise ValueError("expected 1 to 32 images") from None
+    results = []
+    for image in images:
+        if len(results) == MAX_BATCH:
+            raise ValueError("expected 1 to 32 images")
         _validate(image)
         if image[:2] != reference[:2]:
             raise ValueError("dimensions differ")
-    pixels = reference[2]
-    return [_count(pixels, data) for _, _, data in batch]
+        results.append(_count(reference[2], image[2]))
+        del image
+    if not results:
+        raise ValueError("expected 1 to 32 images")
+    return results
 
 
 def _count(left, right):

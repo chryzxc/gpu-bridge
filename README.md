@@ -37,7 +37,7 @@ Applications would opt in to specific operations. GPU Bridge will not move arbit
 
 ## Compare images on the CPU
 
-Each image is a `(width, height, bytes)` tuple with tightly packed RGBA8 pixels. Pass a list or tuple of 1–32 equally sized candidates. Each image is limited to 16,777,216 pixels. A change in any channel counts once, even if the pixel is transparent. Invalid inputs raise `ValueError` before comparison.
+Each image is a `(width, height, bytes)` tuple with tightly packed RGBA8 pixels. Pass an iterable of 1–32 equally sized candidates. Each image is limited to 16,777,216 pixels. A change in any channel counts once, even if the pixel is transparent. Invalid inputs raise `ValueError`; no partial results are returned, although earlier candidates may already have been compared.
 
 ```python
 from rgba import compare_batch
@@ -47,7 +47,7 @@ changed = (1, 1, bytes([255, 255, 255, 255]))
 print(compare_batch(reference, [reference, changed]))  # [0, 1]
 ```
 
-The comparison skips identical blocks. It reads caller-owned buffers, so the caller must still budget memory for the input batch. The simulator models a single worker and returns decisions; it does not run a fallback job or protect real hardware.
+The comparison skips identical blocks. It reads caller-owned buffers without preloading a generated batch; the caller and generator remain responsible for their own memory use. The simulator models a single worker and returns decisions; it does not run a fallback job or protect real hardware.
 
 ## Development
 
