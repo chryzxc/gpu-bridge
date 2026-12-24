@@ -29,20 +29,35 @@ Consider comparing a batch of images against one reference. A CPU implementation
 | --- | --- |
 | Read video memory usage | Implemented in `probe.py` |
 | Compare a synthetic OpenCL operation with a CPU result | Experimental code; execution gated |
-| Compare image batches and measure end-to-end cost | [Proposed workload](docs/validation.md) |
+| Count changed pixels in RGBA8 batches | CPU implementation in `rgba.py`; [evaluation protocol](docs/validation.md) |
+| Model admission, cancellation, deadlines and device loss | CPU-only model in `simulation.py`; no hardware access |
 | Cache disposable objects and recover from device loss | [Design](docs/plan.md) |
 
 Applications would opt in to specific operations. GPU Bridge will not move arbitrary processes, modify swap, or keep the only copy of important data in video memory.
+
+## Compare images on the CPU
+
+Each image is a `(width, height, bytes)` tuple with tightly packed RGBA8 pixels. Pass a list or tuple of 1–32 equally sized candidates. Each image is limited to 16,777,216 pixels. A change in any channel counts once, even if the pixel is transparent. Invalid inputs raise `ValueError` before comparison.
+
+```python
+from rgba import compare_batch
+
+reference = (1, 1, bytes([0, 0, 0, 255]))
+changed = (1, 1, bytes([255, 255, 255, 255]))
+print(compare_batch(reference, [reference, changed]))  # [0, 1]
+```
+
+The comparison skips identical blocks. It reads caller-owned buffers, so the caller must still budget memory for the input batch. The simulator models a single worker and returns decisions; it does not run a fallback job or protect real hardware.
 
 ## Development
 
 On an isolated CPU test runner, run the contract tests with the Python standard library:
 
 ```sh
-python3 -m unittest -v test_probe
+python3 -B -m unittest discover -v -p 'test_*.py'
 ```
 
-The tests cover result verification and device admission without opening a GPU. They do not establish hardware compatibility or performance. The optional compute dependencies are listed in `requirements.in`, with pinned distributions in `requirements.txt`. Installing them does not enable GPU execution.
+The tests check byte-level correctness and simulated failures without opening a GPU. Timings compare two CPU implementations on synthetic data. They do not establish hardware compatibility or performance. The optional compute dependencies are listed in `requirements.in`, with pinned distributions in `requirements.txt`. Installing them does not enable GPU execution.
 
 See the [validation protocol](docs/validation.md) for correctness cases and the [design plan](docs/plan.md) for failure handling and performance criteria. When proposing a workload, include a CPU baseline, the data that would cross the device boundary, and how to recover if the device becomes unavailable.
 

@@ -1,10 +1,8 @@
 import unittest
-from importlib import util
 
 
 class FakeDevice(unittest.TestCase):
     def test_simulated_admission(self):
-        self.assertIsNotNone(util.find_spec('simulation'), 'missing simulated dispatch policy')
         from simulation import Simulator
 
         for field, value in [('age', None), ('age', 3), ('age', -1), ('known', False),
@@ -26,7 +24,6 @@ class FakeDevice(unittest.TestCase):
         route, ticket = sim.begin(state, 8, 5)
         self.assertEqual((route, sim.reserved), ('simulate', 8))
         self.assertEqual(sim.begin(state, 1, 5)[0], 'cpu')
-        self.assertTrue(hasattr(sim, 'finish'), 'missing completion handling')
         self.assertEqual(sim.finish(ticket, 'cancel'), 'discard')
         self.assertEqual(sim.reserved, 0)
         _, newer = sim.begin(state, 8, 5)

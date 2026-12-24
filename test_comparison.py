@@ -25,10 +25,16 @@ class Comparison(unittest.TestCase):
         for kind, candidate, expected in [('sparse', data[:-1] + bytes([data[-1] ^ 1]), 1),
                                          ('dense', bytes(x ^ 1 for x in data), 256 * 256)]:
             batch = [(256, 256, candidate)] * 8
-            times = []
-            for _ in range(7):
-                start = time.perf_counter_ns()
-                actual = compare_batch(ref, batch)
-                times.append((time.perf_counter_ns() - start) / 1e6)
-                self.assertEqual(actual, [expected] * 8)
-            print('BENCH', kind, 'median_ms', statistics.median(times))
+            timings = {'scalar': [], 'packed': []}
+            for i in range(7):
+                for route in (list(timings) if i % 2 else list(reversed(timings))):
+                    start = time.perf_counter_ns()
+                    if route == 'scalar':
+                        actual = [sum(data[j:j+4] != buf[j:j+4] for j in range(0, len(data), 4))
+                                  for _, _, buf in batch]
+                    else:
+                        actual = compare_batch(ref, batch)
+                    timings[route].append((time.perf_counter_ns() - start) / 1e6)
+                    self.assertEqual(actual, [expected] * 8)
+            for route, samples in timings.items():
+                print('BENCH', kind, route, 'median_ms', statistics.median(samples))

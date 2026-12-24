@@ -1,10 +1,8 @@
 import unittest
-from importlib import util
 
 
 class BatchContract(unittest.TestCase):
     def test_counts_pixels_not_channels_in_input_order(self):
-        self.assertIsNotNone(util.find_spec("rgba"), "RGBA reference is missing")
         from rgba import compare_batch
 
         transparent = bytes(4)

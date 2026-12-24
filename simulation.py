@@ -33,3 +33,20 @@ class Simulator:
         self.reserved = size
         self.deadline = deadline
         return 'simulate', self.active
+
+    def finish(self, ticket, outcome):
+        """Consume a ticket once. Only valid, timely completions can be accepted."""
+        if type(ticket) is not int or ticket != self.active:
+            return 'discard'
+        self.active = None
+        self.reserved = 0
+        now = self.clock()
+        if not _number(now) or now >= self.deadline:
+            self.quarantined = True
+            return 'stop'
+        if outcome == 'cancel':
+            return 'discard'
+        if outcome == 'ok':
+            return 'accept'
+        self.quarantined = True
+        return 'retry_cpu' if outcome in ('lost', 'mismatch') else 'stop'
