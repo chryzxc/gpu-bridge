@@ -69,7 +69,7 @@ To inspect an existing trial in an approved lab, pipe a trusted supervisor’s n
 python3 offload_view.py trial.html < trial.jsonl
 ```
 
-Each outcome needs `status` (`verified`, `native`, `retry` or `timeout`) and elapsed `seconds`. Optional `peak` is the maximum temperature in °C. The report counts all outcomes and keeps the latest 50 rows. It displays what the supervisor reports; it cannot independently verify a GPU launch. The CPU worker does not emit this format.
+Each outcome needs `status` (`verified`, `native`, `retry` or `timeout`) and elapsed `seconds`. Optional `peak` is the maximum temperature in °C. The report keeps the latest 50 rows. Session totals retain timeouts, failed trials and invalid or unknown records even after those rows scroll out. Host samples show the latest reading and the highest observed value for each metric across the input stream. Missing values do not reset earlier peaks. These are sampled host peaks, not per-job measurements; brief spikes can be missed. It displays what the supervisor reports; it cannot independently verify a GPU launch. The CPU worker does not emit this format.
 
 For a separate host activity view in an **approved GPU lab**, set `PCI_SLOT` to the approved device’s canonical PCI address. Both tools use only the Python standard library.
 
