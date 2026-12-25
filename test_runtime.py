@@ -79,7 +79,9 @@ class RuntimeTests(unittest.TestCase):
         invoke('dashboard', '--samples', '0', code=2)
 
     def test_approved_dashboard(self):
-        with patch('probe.snapshot', return_value={'free_mib': 50, 'total_mib': 100}) as sample,                 patch('sys.argv', [CLI, 'dashboard', '--approved-lab']),                 patch('sys.stdout', new_callable=io.StringIO) as out:
+        with patch('probe.snapshot', return_value={'free_mib': 50, 'total_mib': 100}) as sample, \
+                patch('sys.argv', [CLI, 'dashboard', '--approved-lab']), \
+                patch('sys.stdout', new_callable=io.StringIO) as out:
             runpy.run_path(CLI, run_name='__main__')
             sample.assert_called_once_with()
             self.assertIn('50.0 / 100.0 MiB free', out.getvalue())
