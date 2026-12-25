@@ -21,6 +21,14 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           persist-credentials: false
-      - name: Standard library tests only
+      - name: Install CPU-only OpenCL runtime on hosted runner
         if: runner.environment == 'github-hosted'
-        run: python3 -B -m unittest discover -v -p 'test_*.py'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends pocl-opencl-icd python3-pyopencl python3-numpy
+      - name: CPU contracts including real OpenCL kernels
+        if: runner.environment == 'github-hosted'
+        env:
+          OCL_ICD_VENDORS: /etc/OpenCL/vendors/pocl.icd
+          POCL_MAX_PTHREAD_COUNT: '2'
+        run: /usr/bin/python3 -B -m unittest discover -v -p 'test_*.py'
