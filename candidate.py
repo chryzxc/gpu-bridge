@@ -1,7 +1,6 @@
 """Opt-in CPU OpenCL trial. No physical device discovery."""
 import multiprocessing as mp
 import random
-import resource
 from contextlib import contextmanager
 from dataclasses import dataclass
 from math import isfinite
@@ -106,6 +105,19 @@ class Profile:
     cpu_p95: float
     device_p95: float
     pairs: int
+    workload: str = ''
+    backend: str = ''
+    measured: float = 0
+
+
+def workload_id(data, keys):
+    from hashlib import sha256
+    digest = sha256(len(data).to_bytes(8, 'big'))
+    digest.update(data)
+    for key in keys:
+        digest.update(bytes([len(key)]))
+        digest.update(key)
+    return digest.hexdigest()
 
 
 def number(v):
@@ -204,13 +216,32 @@ def execute(data, keys, *, profile=None, psi=None, age=None, trial_mode=False,
     if not all(number(x) and x > 0 for x in (worker_limit, timeout)):
         raise ValueError('invalid timeout')
     end = monotonic() + timeout
-    if trial_mode is not True and not prefer_device(profile, psi, age):
+    checkpoint(end, cancel)
+    if trial_mode is not True and not (
+            worker is _batch and prefer_device(profile, psi, age)
+            and profile.backend == 'pocl-cpu-v1' and number(profile.measured)
+            and 0 < profile.measured and 0 <= monotonic() - profile.measured <= 60
+            and profile.workload == workload_id(data, keys)):
+
         return native(data, keys, end, cancel), 'native'
     result = isolated(worker, (data, keys), end, worker_limit, cancel, heartbeat)
     expected = native(data, keys, end, cancel)
     if type(result) is list and all(type(v) is int for v in result) and result == expected:
         return result, 'verified'
     return expected, 'retry'
+
+
+def peak_rss_kib():
+    try:
+        with open('/proc/self/status', encoding='ascii', errors='replace') as status:
+            for line in status:
+                fields = line.split()
+                if len(fields) == 3 and fields[0] == 'VmHWM:' and fields[2] == 'kB':
+                    value = int(fields[1])
+                    return value if value > 0 else None
+    except (OSError, ValueError):
+        pass
+    return None
 
 
 def _measure(path):
@@ -240,7 +271,7 @@ def _measure(path):
     metrics = dict(zip(('uploads', 'transfers', 'bytes'), (a-b for a, b in zip(current, previous))))
     metrics.update(median_ms=median(samples), p95_ms=sorted(samples)[18],
                    setup_ms=initial*1000, total_ms=elapsed*1000,
-                   rss_kib=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
+                   rss_kib=peak_rss_kib())
     return rows, metrics
 
 
@@ -271,10 +302,12 @@ def _bound(factory, identity, budget, data, keys):
 
 
 def lab_trial(data, keys, *, factory, limits, read_sample, approved=False, cancel=None):
-    """Single supervised trial. No real adapter or hardware authorization included."""
+    """Single supervised trial. Requires a trusted adapter and independent approval."""
     from functools import partial
     from lab_guard import Guard
     validate(data, keys)
+    if cancel is not None and cancel.is_set():
+        raise InterruptedError('cancelled')
     if approved is not True:
         raise PermissionError('explicit lab approval required')
     guard = Guard(limits, opted_in=True)

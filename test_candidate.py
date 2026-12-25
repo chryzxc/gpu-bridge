@@ -49,6 +49,18 @@ class Candidate(unittest.TestCase):
             self.assertFalse(prefer_device(profile, psi, age))
         self.assertEqual(execute(b'aaa', (b'aa',)), ([2], 'native'))
 
+    def test_profile_scope(self):
+        from dataclasses import replace
+        keys = (b'a',)
+        good = Profile(10, 7, 12, 11, 20, candidate.workload_id(b'a', keys),
+                       'pocl-cpu-v1', time.monotonic())
+        with patch('candidate.isolated', return_value=[1]) as worker:
+            for bad in (replace(good, measured=good.measured-61), replace(good, backend='other'),
+                        replace(good, workload=candidate.workload_id(b'b', keys))):
+                self.assertEqual(execute(b'a', keys, profile=bad, psi=1, age=0)[1], 'native')
+            worker.assert_not_called()
+            self.assertEqual(execute(b'a', keys, profile=good, psi=1, age=0)[1], 'verified')
+
     def test_worker(self):
         for target in (broken, wrong, hung):
             with patch('candidate.native', wraps=native) as fallback:

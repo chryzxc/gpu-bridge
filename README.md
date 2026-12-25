@@ -70,7 +70,7 @@ finally:
 
 ## Supervised batch experiment
 
-`candidate.py` compares up to 16 patterns in one OpenCL launch per block. Native search remains the default. The isolated trial verifies results, bounds worker lifetime and rejects stale samples. The supplied device implementation is CPU-only. See the [rehearsal and rollback guide](docs/trial.md) for the benchmark scope and requirements for a separate hardware lab.
+`candidate.py` compares up to 16 patterns in one OpenCL launch per block. Native search remains the default. The isolated trial verifies results, bounds worker lifetime and rejects stale samples. Only CPU OpenCL has been exercised. The optional Linux lab adapter requires explicit approval and matching device telemetry; physical GPU operation remains unverified. See the [rehearsal and rollback guide](docs/trial.md) for the benchmark scope and requirements for a separate hardware lab.
 
 ## Development
 
