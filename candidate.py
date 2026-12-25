@@ -1,0 +1,323 @@
+"""Opt-in CPU OpenCL trial. No physical device discovery."""
+import multiprocessing as mp
+import random
+from contextlib import contextmanager
+from dataclasses import dataclass
+from math import isfinite
+from statistics import median
+from time import monotonic
+
+from resident import PoCL, Search
+
+
+PROGRAM = r"""
+__kernel void batch(__global const uchar *src, __global const uchar *keys,
+                    uint length, uint starts, __global uint *out) {
+    uint lane = get_global_id(0), k = get_global_id(1);
+    uint offset = k * 33, width = keys[offset], hits = 0;
+    for (uint i = lane; i < starts && i + width <= length; i += get_global_size(0)) {
+        uint j = 0;
+        while (j < width && src[i+j] == keys[offset+1+j]) ++j;
+        hits += j == width;
+    }
+    out[k * get_global_size(0) + lane] = hits;
+}
+"""
+
+
+def validate(data, keys):
+    if (type(data) is not bytes or type(keys) is not tuple or not 1 <= len(keys) <= 16
+            or any(type(k) is not bytes or not 1 <= len(k) <= 32 for k in keys)):
+        raise ValueError('expected bytes and a tuple of 1-16 patterns of 1-32 bytes')
+
+
+class Batch(Search):
+    def __init__(self, device, **kwargs):
+        super().__init__(device, **kwargs)
+        self.kernel = device.cl.Program(device.ctx, PROGRAM).build().batch
+        self.peak = self.transfers = self.moved = 0
+
+    def many(self, data, keys):
+        import numpy as np
+        validate(data, keys)
+        if self.disabled:
+            raise RuntimeError('quarantined')
+        d = self.device
+        lanes = 128
+        packed = b''.join(bytes([len(k)]) + k.ljust(32, b'\0') for k in keys)
+        result = np.empty((len(keys), lanes), dtype=np.uint32)
+        scratch = len(packed) + result.nbytes
+        if self.block + 31 + scratch > self.budget:
+            raise ValueError('insufficient application buffer budget')
+        totals = [0] * len(keys)
+        if not data:
+            return totals
+        try:
+            while self.used + scratch > self.budget:
+                self._drop()
+                self.evictions += 1
+            with self._buffers(packed, result.nbytes) as (patterns, out):
+                self.transfers += 1
+                self.moved += len(packed)
+                for i in range(0, len(data), self.block):
+                    view = memoryview(data)[i:i+self.block+31]
+                    before = self.uploads
+                    buf = self._resident(view, scratch)
+                    if self.uploads != before:
+                        self.transfers += 1
+                        self.moved += len(view)
+                    self.peak = max(self.peak, self.used + scratch)
+                    starts = min(self.block, len(view))
+                    self.kernel(d.queue, (lanes, len(keys)), None, buf, patterns,
+                                np.uint32(len(view)), np.uint32(starts), out)
+                    d.cl.enqueue_copy(d.queue, result, out, is_blocking=True)
+                    self.launches += 1
+                    self.transfers += 1
+                    self.moved += result.nbytes
+                    for j, hits in enumerate(result.sum(axis=1)):
+                        if int(hits) > starts:
+                            raise RuntimeError('invalid result')
+                        totals[j] += int(hits)
+            return totals
+        except Exception:
+            self.disabled = True
+            self.clear()
+            raise
+
+    @contextmanager
+    def _buffers(self, packed, size):
+        d = self.device
+        pattern = d.upload(packed)
+        try:
+            out = d.cl.Buffer(d.ctx, d.cl.mem_flags.WRITE_ONLY, size)
+            try:
+                yield pattern, out
+            finally:
+                out.release()
+        finally:
+            pattern.release()
+
+
+@dataclass(frozen=True)
+class Profile:
+    cpu: float
+    device: float
+    cpu_p95: float
+    device_p95: float
+    pairs: int
+    workload: str = ''
+    backend: str = ''
+    measured: float = 0
+
+
+def workload_id(data, keys):
+    from hashlib import sha256
+    digest = sha256(len(data).to_bytes(8, 'big'))
+    digest.update(data)
+    for key in keys:
+        digest.update(bytes([len(key)]))
+        digest.update(key)
+    return digest.hexdigest()
+
+
+def number(v):
+    return type(v) in (float, int) and abs(v) < 1e15 and isfinite(v)
+
+
+def prefer_device(p, psi, age):
+    return (type(p) is Profile and type(p.pairs) is int and p.pairs >= 20
+            and number(age) and 0 <= age <= 2 and number(psi) and 0 <= psi < 10
+            and all(number(v) and v > 0 for v in (p.cpu, p.device, p.cpu_p95, p.device_p95))
+            and p.cpu_p95 >= p.cpu and p.device_p95 >= p.device
+            and p.device <= p.cpu * 0.85 and p.device_p95 <= p.cpu_p95 * 1.05)
+
+
+def checkpoint(end, cancel):
+    if cancel is not None and cancel.is_set():
+        raise InterruptedError('cancelled')
+    if monotonic() >= end:
+        raise TimeoutError('deadline expired')
+
+
+def native(data, keys, end=float('inf'), cancel=None):
+    validate(data, keys)
+    counts = []
+    for key in keys:
+        start = hits = 0
+        while True:
+            checkpoint(end, cancel)
+            index = data.find(key, start)
+            if index < 0:
+                break
+            hits += 1
+            start = index + 1
+        counts.append(hits)
+    checkpoint(end, cancel)
+    return counts
+
+
+def _batch(data, keys):
+    engine = Batch(PoCL())
+    try:
+        return engine.many(data, keys)
+    finally:
+        engine.clear()
+
+
+def _child(sender, fn, args):
+    try:
+        sender.send(fn(*args))
+    except Exception:
+        sender.send(None)
+    finally:
+        sender.close()
+
+
+def isolated(fn, args, end, limit, cancel=None, heartbeat=None):
+    ctx = mp.get_context('spawn')
+    checkpoint(end, cancel)
+    cutoff = min(end, monotonic() + limit)
+    receive, send = ctx.Pipe(False)
+    child = ctx.Process(target=_child, args=(send, fn, args))
+    try:
+        child.start()
+        send.close()
+        while True:
+            checkpoint(end, cancel)
+            if heartbeat:
+                heartbeat()
+            if monotonic() >= cutoff:
+                return None
+            if receive.poll(0.025):
+                try:
+                    value = receive.recv()
+                except EOFError:
+                    return None
+                checkpoint(end, cancel)
+                if heartbeat:
+                    heartbeat()
+                return value if monotonic() < cutoff else None
+    finally:
+        receive.close()
+        send.close()
+        if child.pid is not None:
+            child.join(0.05)
+            if child.is_alive():
+                child.kill()
+                child.join(1)
+            if child.is_alive():
+                raise RuntimeError('worker did not stop')
+        child.close()
+
+
+def execute(data, keys, *, profile=None, psi=None, age=None, trial_mode=False,
+            worker=_batch, worker_limit=5, timeout=10, cancel=None, heartbeat=None):
+    validate(data, keys)
+    if not all(number(x) and x > 0 for x in (worker_limit, timeout)):
+        raise ValueError('invalid timeout')
+    end = monotonic() + timeout
+    checkpoint(end, cancel)
+    if trial_mode is not True and not (
+            worker is _batch and prefer_device(profile, psi, age)
+            and profile.backend == 'pocl-cpu-v1' and number(profile.measured)
+            and 0 < profile.measured and 0 <= monotonic() - profile.measured <= 60
+            and profile.workload == workload_id(data, keys)):
+
+        return native(data, keys, end, cancel), 'native'
+    result = isolated(worker, (data, keys), end, worker_limit, cancel, heartbeat)
+    expected = native(data, keys, end, cancel)
+    if type(result) is list and all(type(v) is int for v in result) and result == expected:
+        return result, 'verified'
+    return expected, 'retry'
+
+
+def peak_rss_kib():
+    try:
+        with open('/proc/self/status', encoding='ascii', errors='replace') as status:
+            for line in status:
+                fields = line.split()
+                if len(fields) == 3 and fields[0] == 'VmHWM:' and fields[2] == 'kB':
+                    value = int(fields[1])
+                    return value if value > 0 else None
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def _measure(path):
+    start = monotonic()
+    data = random.Random(1701).randbytes(1 << 20)
+    engine = None if path == 'native' else Batch(PoCL())
+    samples = []
+    rows = []
+    if path == 'warm':
+        engine.many(data, (b'prefix',))
+    initial = monotonic() - start
+    previous = (engine.uploads, engine.transfers, engine.moved) if engine else (0, 0, 0)
+    try:
+        for i in range(20):
+            tick = monotonic()
+            keys = tuple(data[j:j+8+i%7] for j in range(i, len(data), 131072))
+            if path == 'cold':
+                engine.clear()
+            actual = engine.many(data, keys) if engine else native(data, keys)
+            samples.append((monotonic() - tick) * 1000)
+            rows.append(actual)
+        current = (engine.uploads, engine.transfers, engine.moved) if engine else (0, 0, 0)
+    finally:
+        if engine:
+            engine.clear()
+    elapsed = monotonic() - start
+    metrics = dict(zip(('uploads', 'transfers', 'bytes'), (a-b for a, b in zip(current, previous))))
+    metrics.update(median_ms=median(samples), p95_ms=sorted(samples)[18],
+                   setup_ms=initial*1000, total_ms=elapsed*1000,
+                   rss_kib=peak_rss_kib())
+    return rows, metrics
+
+
+def trial():
+    result = {}
+    expected = None
+    for route in ('native', 'cold', 'warm'):
+        measured = isolated(_measure, (route,), monotonic()+25, 24)
+        if measured is None:
+            raise RuntimeError('measurement failed')
+        values, result[route] = measured
+        if expected is not None and values != expected:
+            raise RuntimeError('incorrect batch result')
+        expected = values
+    return result
+
+
+def _bound(factory, identity, budget, data, keys):
+    # An approved external adapter must bind before creating its context.
+    with factory(identity) as device:
+        if device.identity != identity:
+            raise PermissionError('wrong binding')
+        engine = Batch(device, budget=budget, block=min(262144, budget // 2))
+        try:
+            return engine.many(data, keys)
+        finally:
+            engine.clear()
+
+
+def lab_trial(data, keys, *, factory, limits, read_sample, approved=False, cancel=None):
+    """Single supervised trial. Requires a trusted adapter and independent approval."""
+    from functools import partial
+    from lab_guard import Guard
+    validate(data, keys)
+    if cancel is not None and cancel.is_set():
+        raise InterruptedError('cancelled')
+    if approved is not True:
+        raise PermissionError('explicit lab approval required')
+    guard = Guard(limits, opted_in=True)
+    with guard.session(read_sample(), monotonic(), limits.budget, lambda: None):
+        def monitor():
+            guard.check(read_sample(), monotonic())
+        monitor()
+        outcome = execute(data, keys, trial_mode=True, cancel=cancel,
+                          worker=partial(_bound, factory, limits.device, limits.budget),
+                          worker_limit=limits.duration, timeout=limits.duration,
+                          heartbeat=monitor)
+        monitor()
+        return outcome
