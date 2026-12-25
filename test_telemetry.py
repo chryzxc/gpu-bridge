@@ -23,9 +23,9 @@ class Adapters(unittest.TestCase):
         self.device.mkdir()
         (self.device / 'class').write_text('0x030000')
         self.vendor = self.device / 'vendor'
-        self.vendor.write_text('0x8086')
+        self.vendor.write_text('0xfffe')
         self.read = Mock(return_value=tm.Reading(SLOT, 4 << 20, 2 << 20, 42000))
-        self.source = tm.Provider(0x8086, self.read)
+        self.source = tm.Provider(0xfffe, self.read)
 
     def test_extension_and_normalization(self):
         bound = tm.resolve(SLOT, self.root, (self.source,))

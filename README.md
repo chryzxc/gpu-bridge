@@ -4,6 +4,23 @@ GPU Bridge is an experimental Python project for deciding when a Linux applicati
 
 The current prototype reads video memory counters and contains a gated OpenCL experiment. It is not a drop-in RAM expansion, a system scheduler, or a production cache. GPU execution is disabled by default and no device profiles are enabled.
 
+## Application search
+
+GPU Bridge only handles work an application explicitly submits. It does not redirect Linux processes. In the approved CPU lab:
+
+```python
+from bridge import Bridge
+
+bridge = Bridge(mode="auto")
+bridge.cache("sample", b"ababa")
+assert bridge.search("sample", (b"aba", b"ba")) == [2, 2]
+assert bridge.route == "native"
+```
+
+The named store holds host bytes. See [routing and calibration](docs/routing.md) for the isolated CPU experiment and opt-in device inventory. These are not hardware qualification results.
+
+The [volatile object cache](docs/cache.md) is a separate worker component. The [Sysman reader](docs/intel.md) is an experimental telemetry interface, not a hardware support claim.
+
 ## Quick start
 
 On an explicitly approved disposable Linux lab machine, run this read-only diagnostic:
