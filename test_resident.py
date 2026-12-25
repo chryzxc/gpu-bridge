@@ -59,3 +59,42 @@ class Contracts(unittest.TestCase):
         with self.assertRaises(TimeoutError):
             self.s.count(b'abc', b'a', deadline=0)
         self.assertEqual(self.s.uploads, 0)
+
+    def test_files(self):
+        from tempfile import TemporaryDirectory
+        from pathlib import Path
+        with TemporaryDirectory() as folder:
+            a, b = Path(folder)/'a', Path(folder)/'b'
+            a.write_bytes(b'x'*127 + b'ababa')
+            b.write_bytes(b'ba')
+            self.assertEqual(self.s.files([a, b], b'aba', psi=0), [2, 0])
+            self.assertGreater(self.s.launches, 0)
+            a.write_bytes(b'x'*132)
+            self.assertEqual(self.s.files([a], b'aba', psi=0), [0])
+            with self.assertRaises(ValueError):
+                self.s.files([a], b'a'*33, psi=0)
+
+    def test_compare_paths(self):
+        from statistics import median
+        from time import perf_counter_ns
+        engine = Search(self.device, budget=1 << 20, block=65536)
+        self.addCleanup(engine.clear)
+        data = random.Random(123).randbytes(262144)
+        patterns = [data[i:i+12] for i in (0, 65533, 234567)]
+        samples = {'cpu': [], 'cold': [], 'warm': []}
+        for i in range(5):
+            for route in (list(samples) if i % 2 else list(reversed(samples))):
+                engine.clear()
+                if route == 'warm':
+                    engine.count(data, patterns[0], psi=0)
+                before = engine.uploads
+                start = perf_counter_ns()
+                for query in patterns:
+                    if route == 'cold':
+                        engine.clear()
+                    self.assertEqual(engine.count(data, query, psi=None if route == 'cpu' else 0), 1)
+                samples[route].append((perf_counter_ns()-start)/1e6)
+                self.assertEqual(engine.uploads-before, 12 if route == 'cold' else 0)
+        for route, values in samples.items():
+            print('METRIC', route, 'median_ms', median(values))
+        self.assertFalse(engine.disabled)
