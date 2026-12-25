@@ -2,6 +2,10 @@
 
 GPU Bridge is an experimental Python project for deciding when a Linux application should move work or reusable data to a GPU. It starts with a practical question: **does the application finish sooner or use less system memory after paying for data transfers?**
 
+**Status: experimental.** The application and CLI use the CPU by default. A separate supervised Linux adapter has run a synthetic search on a physical GPU and matched the native result. That checks correctness, not speed, device compatibility or production readiness.
+
+[Run a CPU search](#command-line) · [View trial results](#offload-monitor) · [Review safety limits](docs/trial.md)
+
 ## How it works
 
 An application submits a specific operation, such as counting matches in a block of text. **GPU Bridge does not redirect other Linux processes or turn video memory into system RAM.**
@@ -57,6 +61,24 @@ The first response contains `[[2, 2], [2], [2]]` in submission order. The worker
 
 `./gpu-bridge dashboard --samples 3` shows the new command’s own CPU time and peak RAM, not another process’s jobs. Only in a separately approved GPU lab, `dashboard --approved-lab` also reads available VRAM and `detect --approved-lab --details` groups devices by screening outcome. A candidate is not a qualified device. See the [worker protocol and limits](docs/worker.md).
 
+### Offload monitor
+
+To inspect an existing trial in an approved lab, pipe a trusted supervisor’s newline-delimited JSON into the HTML viewer. Use a **new** file in a private directory. Open the file in a browser; it refreshes while input is open and becomes a static report at EOF.
+
+```sh
+python3 offload_view.py trial.html < trial.jsonl
+```
+
+Each outcome needs `status` (`verified`, `native`, `retry` or `timeout`) and elapsed `seconds`. Optional `peak` is the maximum temperature in °C. The report counts all outcomes and keeps the latest 50 rows. It displays what the supervisor reports; it cannot independently verify a GPU launch. The CPU worker does not emit this format.
+
+For a separate host activity view in an **approved GPU lab**, set `PCI_SLOT` to the approved device’s canonical PCI address. Both tools use only the Python standard library.
+
+```sh
+python3 offload_sample.py --approved-lab --slot "$PCI_SLOT" --seconds 10 | python3 offload_view.py activity.html
+```
+
+The sampler reads aggregate CPU usage and, where Linux exposes them, GPU busy percentage, used VRAM and temperature. It skips device counters while suspended. Missing readings appear as dashes, not zero. Samples do not count as jobs: other applications can use the same GPU. This one-second display is not a safety watchdog. A supervisor can interleave sample records and outcomes in one stream. Neither command runs a workload, changes routing or starts a network service.
+
 ## Application search
 
 This example counts overlapping matches in the approved CPU lab. Both `aba` and `ba` occur twice in `ababa`:
@@ -74,7 +96,7 @@ The named store holds host bytes. See [routing and calibration](docs/routing.md)
 
 The [volatile object cache](docs/cache.md) is a separate worker component. The [Sysman reader](docs/intel.md) is an experimental telemetry interface, not a hardware support claim.
 
-## Quick start
+## Read-only device probe
 
 On an explicitly approved disposable Linux lab machine, run this read-only diagnostic:
 
@@ -135,7 +157,9 @@ finally:
 
 ## Supervised batch experiment
 
-`candidate.py` compares up to 16 patterns in one OpenCL launch per block. Native search remains the default. The isolated trial verifies results, bounds worker lifetime and rejects stale samples. Only CPU OpenCL has been exercised. The optional Linux lab adapter requires explicit approval and matching device telemetry; physical GPU operation remains unverified. See the [rehearsal and rollback guide](docs/trial.md) for the benchmark scope and requirements for a separate hardware lab.
+`candidate.py` compares up to 16 patterns in one OpenCL launch per block. Native search remains the default. The isolated trial verifies results, bounds worker lifetime and rejects stale samples. The optional Linux lab adapter requires explicit approval and matching device telemetry. It accepts a GPU result only after a CPU comparison and a clean worker exit within the deadline. See the [rehearsal and rollback guide](docs/trial.md) for the benchmark scope and requirements for a separate hardware lab.
+
+The [controlled local check](docs/trial.md#controlled-local-check) allows one owner-approved synthetic trial on a nonproduction Linux host. It does not enable automatic GPU routing or qualify a device.
 
 ## Development
 
