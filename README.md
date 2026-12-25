@@ -68,6 +68,10 @@ finally:
 
 `pressure(text)` parses a supplied memory PSI sample. Missing, invalid or high pressure selects native search and releases cache entries. The 10% cutoff is an experimental policy, not a tuned threshold. The cache retains up to 1,024 content-keyed blocks and reserves space for query and output buffers within a 16 MiB application buffer ceiling. This excludes driver allocations and host memory. On a runtime error the worker disables the device and retries the current window on CPU if time remains. Deadlines are cooperative, not a way to interrupt a hung driver. Initialization errors propagate to the caller.
 
+## Supervised batch experiment
+
+`candidate.py` compares up to 16 patterns in one OpenCL launch per block. Native search remains the default. The isolated trial verifies results, bounds worker lifetime and rejects stale samples. The supplied device implementation is CPU-only. See the [rehearsal and rollback guide](docs/trial.md) for the benchmark scope and requirements for a separate hardware lab.
+
 ## Development
 
 Use the manual CPU workflow on an approved hosted runner. The full suite requires the PoCL CPU runtime, PyOpenCL and NumPy. With only the PoCL ICD visible, the test command is:

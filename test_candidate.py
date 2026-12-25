@@ -79,3 +79,27 @@ class Candidate(unittest.TestCase):
             print('METRIC', path, row)
         self.assertEqual(result['warm']['uploads'], 0)
         self.assertGreater(result['cold']['uploads'], 0)
+
+
+class FixtureDevice(PoCL):
+    def __init__(self, identity):
+        super().__init__()
+        self.identity = 'fixture'
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        self.queue.finish()
+
+
+class Rehearsal(unittest.TestCase):
+    def test_supervision(self):
+        from candidate import lab_trial
+        from lab_guard import Limits, Sample
+        args = dict(factory=FixtureDevice, limits=Limits('fixture', 60, 2, 65536, 64, 20),
+                    read_sample=lambda: Sample('fixture', time.monotonic(), 30, 131072))
+        with self.assertRaises(PermissionError):
+            lab_trial(b'abc', (b'abc',), **args)
+        self.assertEqual(lab_trial(b'abcabc', (b'abc',), approved=True, **args),
+                         ([2], 'verified'))
