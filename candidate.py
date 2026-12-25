@@ -182,21 +182,26 @@ def isolated(fn, args, end, limit, cancel=None, heartbeat=None):
     try:
         child.start()
         send.close()
+        received = False
         while True:
             checkpoint(end, cancel)
             if heartbeat:
                 heartbeat()
-            if monotonic() >= cutoff:
+            remaining = cutoff - monotonic()
+            if remaining <= 0:
                 return None
-            if receive.poll(0.025):
+            # A payload can arrive before worker finalizers run. Supervise
+            # shutdown under the same deadline instead of trusting the pipe.
+            if received:
+                if child.exitcode is not None:
+                    return value if child.exitcode == 0 else None
+                child.join(min(remaining, 0.025))
+            elif receive.poll(min(remaining, 0.025)):
                 try:
                     value = receive.recv()
                 except EOFError:
                     return None
-                checkpoint(end, cancel)
-                if heartbeat:
-                    heartbeat()
-                return value if monotonic() < cutoff else None
+                received = True
     finally:
         receive.close()
         send.close()
