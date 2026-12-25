@@ -1,0 +1,67 @@
+import importlib.util
+import json
+import subprocess
+import sys
+import unittest
+from unittest.mock import patch
+
+
+class Workloads(unittest.TestCase):
+    def module(self):
+        self.assertIsNotNone(importlib.util.find_spec('workloads'), 'missing workload adapter')
+        import workloads
+        return workloads
+
+    def cli(self, *args, text=''):
+        return subprocess.run([sys.executable, 'gpu-bridge', *args], input=text,
+                              capture_output=True, text=True, timeout=10)
+
+    def test_process_report(self):
+        self.assertNotEqual(self.cli('hotspots').returncode, 0)
+        self.assertNotEqual(self.cli('hotspots', '--approved-lab', '--samples', '0').returncode, 0)
+        result = self.cli('hotspots', '--approved-lab')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('top', json.loads(result.stdout))
+
+    def test_pid_reuse_and_multiple_cores(self):
+        w = self.module()
+        old = {(1, 7): ('compiler', 10), (2, 4): ('editor', 100)}
+        new = {(1, 7): ('compiler', 260), (2, 9): ('editor', 500)}
+        self.assertEqual(w.rank(old, new, 1, 100),
+                         [{'name': 'compiler', 'core_pct': 250.0, 'eligibility': 'unknown'}])
+
+    def test_pipe(self):
+        result = self.cli('route', text=json.dumps({'text': 'ababa', 'patterns': ['aba', 'ba']}))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        row = json.loads(result.stdout)
+        self.assertEqual((row['counts'], row['status'], row['saved_ms']), ([2, 2], 'native', None))
+        self.assertNotIn('ababa', result.stdout)
+        for bad in ('{}', 'x' * 65537, '{"text":"a","patterns":["a"],"approved":true}'):
+            self.assertEqual(self.cli('route', text=bad).returncode, 2)
+
+    def test_lab_gate(self):
+        w = self.module()
+        from lab_guard import Limits
+        limits = Limits('0000:01:00.0', 65, .5, 65536, 2 << 30, 3)
+        data, keys = b'ababa', (b'aba',)
+        case = w.case_id(data, keys, limits, 'driver-v1')
+        records = [w.Session(case, str(i), ((10., 7.),) * 30) for i in range(3)]
+        options = dict(limits=limits, runtime='driver-v1', approved=True)
+        with patch('lab_linux.run', return_value=([2], 'verified')) as run:
+            for rows in (records[:2], records[:1] * 3,
+                         records[:2] + [w.Session(case, '2', ((10., 11.),) * 30)],
+                         records[:2] + [w.Session(case, '2', ((10., float('nan')),) * 30)],
+                         records[:2] + [w.Session(case, '2', ((10., 7.),) * 28 + ((10., 12.),) * 2)]):
+                self.assertEqual(w.route(data, keys, sessions=rows, **options)['status'], 'native')
+            self.assertEqual(w.route(b'other', keys, sessions=records, **options)['status'], 'native')
+            self.assertEqual(w.route(data, keys, sessions=records, limits=limits,
+                                     runtime='driver-v1')['status'], 'native')
+            run.assert_not_called()
+            result = w.route(data, keys, sessions=records, **options)
+            run.assert_called_once()
+            self.assertEqual(result['status'], 'verified')
+            self.assertAlmostEqual(result['saved_ms'], 10 - result['seconds'] * 1000)
+            run.side_effect = TimeoutError()
+            fallback = w.route(data, keys, sessions=records, **options)
+            self.assertEqual((fallback['status'], fallback['counts']), ('native', [2]))
+            self.assertIsNone(fallback['saved_ms'])
