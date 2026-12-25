@@ -16,7 +16,7 @@ jobs:
   checks:
     if: inputs.included_only && github.actor == github.repository_owner
     runs-on: ubuntu-24.04
-    timeout-minutes: 2
+    timeout-minutes: 3
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
@@ -32,3 +32,9 @@ jobs:
           OCL_ICD_VENDORS: /etc/OpenCL/vendors/pocl.icd
           POCL_MAX_PTHREAD_COUNT: '2'
         run: /usr/bin/python3 -B -m unittest discover -v -p 'test_*.py'
+      - name: Compare Node and CPU-only search paths on synthetic inputs
+        if: runner.environment == 'github-hosted'
+        env:
+          OCL_ICD_VENDORS: /etc/OpenCL/vendors/pocl.icd
+          POCL_MAX_PTHREAD_COUNT: '2'
+        run: /usr/bin/python3 -B -m unittest -v screen_test
