@@ -34,6 +34,26 @@ def enumerate_gpus(*, approved=False, providers=DEFAULTS):
     return tuple(sorted(rows, key=lambda r: r.slot))
 
 
+def _screen(row, counts, budget):
+    if counts[row.slot] != 1:
+        return 'ambiguous'
+    if row.shared:
+        return 'shared'
+    if not row.driver:
+        return 'missing_driver'
+    if not row.monitored:
+        return 'no_monitor'
+    if not budget <= row.allocation <= row.total:
+        return 'capacity'
+    return 'candidate'
+
+
+def assessment(rows):
+    """Count static screening outcomes for a 16 MiB buffer, without slot IDs."""
+    counts = Counter(row.slot for row in rows)
+    return dict(Counter(_screen(row, counts, 16 << 20) for row in rows))
+
+
 def recommend(rows, allowed_slots, budget):
     """Rank static capacity only. Live admission stays with the lab guard."""
     if type(budget) is not int or not 32768 <= budget <= 16 << 20:
@@ -42,7 +62,6 @@ def recommend(rows, allowed_slots, budget):
         raise ValueError('expected an explicit slot set')
     rows = tuple(rows)
     counts = Counter(r.slot for r in rows)
-    eligible = (r for r in rows if counts[r.slot] == 1 and r.slot in allowed_slots
-                and r.monitored and not r.shared and r.driver
-                and budget <= r.allocation <= r.total)
+    eligible = (r for r in rows if r.slot in allowed_slots
+                and _screen(r, counts, budget) == 'candidate')
     return min(eligible, key=lambda r: (-r.total, r.slot), default=None)

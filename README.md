@@ -32,7 +32,7 @@ For example, when comparing many images against one reference, the GPU could kee
 
 ## Command line
 
-From the repository root in an approved disposable CPU lab, use Python 3.10 or newer. Each command prints JSON and exits. Nothing runs in the background.
+From the repository root in an approved disposable CPU lab, use Python 3.10 or newer. Commands print JSON except for the text dashboard. Nothing starts automatically.
 
 ```sh
 ./gpu-bridge status
@@ -43,6 +43,19 @@ From the repository root in an approved disposable CPU lab, use Python 3.10 or n
 `status` reports the command’s policy, not live GPU utilization. `search` returns `{"route": "native", "counts": [2, 2]}` in pattern order. Use synthetic text only: command arguments may appear in shell history. Supply 1–16 patterns of 1–32 UTF-8 bytes each. `benchmark` reports the median of five verified native searches on synthetic data, excluding setup. It does not measure GPU performance or change routing.
 
 Only in a **separately approved GPU lab**, `./gpu-bridge detect --approved-lab` uses PyOpenCL to count visible GPUs with PCI information and how many report non-shared memory. It does not run a kernel, qualify devices or enable GPU execution. An unavailable runtime produces an error rather than a misleading count of zero.
+
+### Batch scheduling and monitoring
+
+An application can start `./gpu-bridge worker` as a child process with private pipes. Send one JSON request per line, read one response, then close stdin to stop it. For example, in the CPU lab:
+
+```sh
+printf '%s\n' '{"jobs":[["ababa",["aba","ba"]],["aa",["a"]],["aa",["a"]]]}' \
+  '{"dashboard":true}' '{"stats":true}' | ./gpu-bridge worker
+```
+
+The first response contains `[[2, 2], [2], [2]]` in submission order. The worker searches `aa` first, reuses that result once, then searches `ababa`. The next responses show the same worker’s dashboard and machine-readable counters. No service installation, network listener or GPU computation is involved.
+
+`./gpu-bridge dashboard --samples 3` shows the new command’s own CPU time and peak RAM, not another process’s jobs. Only in a separately approved GPU lab, `dashboard --approved-lab` also reads available VRAM and `detect --approved-lab --details` groups devices by screening outcome. A candidate is not a qualified device. See the [worker protocol and limits](docs/worker.md).
 
 ## Application search
 
