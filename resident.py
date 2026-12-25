@@ -117,8 +117,8 @@ class Search:
         self.uploads += 1
         return buf
 
-    def count(self, data, needle, *, psi=0, deadline=None):
-        """Synthetic zero pressure by default; pass None for unavailable telemetry."""
+    def count(self, data, needle, *, psi=None, deadline=None):
+        """Use native search unless given a valid low-pressure sample."""
         if type(data) is not bytes or type(needle) is not bytes or not needle:
             raise ValueError('expected immutable bytes and a nonempty pattern')
         _check(deadline)
@@ -152,3 +152,38 @@ class Search:
             self.disabled = True
             self.clear()
             return _cpu(data, needle, deadline)
+
+    def files(self, paths, needle, *, psi=None, deadline=None):
+        """Count each immutable regular file separately, with bounded input reads."""
+        import os
+        from stat import S_ISREG
+
+        if type(needle) is not bytes or not 1 <= len(needle) <= 32:
+            raise ValueError('expected 1 to 32 pattern bytes')
+
+        def version(st):
+            return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
+
+        results = []
+        overlap = len(needle) - 1
+        for path in paths:
+            _check(deadline)
+            if not S_ISREG(os.stat(path).st_mode):
+                raise ValueError('regular files only')
+            total = 0
+            tail = b''
+            with open(path, 'rb') as stream:
+                before = version(os.fstat(stream.fileno()))
+                while True:
+                    _check(deadline)
+                    chunk = stream.read(self.block)
+                    if not chunk:
+                        break
+                    window = tail + chunk
+                    total += self.count(window, needle, psi=psi, deadline=deadline)
+                    tail = window[-overlap:] if overlap else b''
+                if before != version(os.fstat(stream.fileno())) or before != version(os.stat(path)):
+                    raise RuntimeError('source changed during scan')
+            _check(deadline)
+            results.append(total)
+        return results

@@ -20,17 +20,17 @@ class Contracts(unittest.TestCase):
             data = bytes(rng.randrange(3) for _ in range(n))
             for needle in (b'\x00', b'\x01\x02', data[120:139] or b'x', b'x'*140):
                 want = sum(data.startswith(needle, i) for i in range(n))
-                self.assertEqual(self.s.count(data, needle), want)
+                self.assertEqual(self.s.count(data, needle, psi=0), want)
         self.assertGreater(self.s.launches, 0)
         self.assertFalse(self.s.disabled)
 
     def test_overlap_and_version(self):
-        self.assertEqual(self.s.count(b'a'*259, b'aaa'), 257)
+        self.assertEqual(self.s.count(b'a'*259, b'aaa', psi=0), 257)
         cold = self.s.uploads
         self.assertGreater(cold, 0)
-        self.assertEqual(self.s.count(b'a'*259, b'aa'), 258)
+        self.assertEqual(self.s.count(b'a'*259, b'aa', psi=0), 258)
         self.assertEqual(self.s.uploads, cold)
-        self.assertEqual(self.s.count(b'b'*259, b'aa'), 0)
+        self.assertEqual(self.s.count(b'b'*259, b'aa', psi=0), 0)
         self.assertGreater(self.s.uploads, cold)
         with self.assertRaises(ValueError):
             self.s.count(b'abc', b'')
@@ -41,16 +41,16 @@ class Contracts(unittest.TestCase):
             self.assertEqual(self.s.count(b'aaa', b'aa', psi=psi), 2)
         self.assertEqual(self.s.uploads, 0)
         for i in range(90):
-            self.assertEqual(self.s.count(bytes([i])*128, bytes([i])), 128)
+            self.assertEqual(self.s.count(bytes([i])*128, bytes([i]), psi=0), 128)
             self.assertLessEqual(self.s.used, 8192)
         self.assertGreater(self.s.evictions, 0)
         self.assertFalse(self.s.disabled)
 
     def test_lost_device(self):
-        self.s.count(b'abc', b'a')
+        self.s.count(b'abc', b'a', psi=0)
         with patch.object(self.device, 'scan', side_effect=RuntimeError('lost')) as fail:
-            self.assertEqual(self.s.count(b'aaaa', b'aa'), 3)
-            self.assertEqual(self.s.count(b'ab', b'a'), 1)
+            self.assertEqual(self.s.count(b'aaaa', b'aa', psi=0), 3)
+            self.assertEqual(self.s.count(b'ab', b'a', psi=0), 1)
             fail.assert_called_once()
         self.assertTrue(self.s.disabled)
         self.assertEqual(self.s.used, 0)

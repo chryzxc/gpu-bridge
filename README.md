@@ -49,15 +49,34 @@ print(compare_batch(reference, [reference, changed]))  # [0, 1]
 
 The comparison skips identical blocks. It reads caller-owned buffers without preloading a generated batch; the caller and generator remain responsible for their own memory use. The simulator models a single worker and returns decisions; it does not run a fallback job or protect real hardware.
 
+## Search immutable data with a bounded cache
+
+`resident.py` is an opt-in OpenCL experiment on a CPU, not a physical VRAM backend. It uses [PoCL](https://portablecl.org/) through PyOpenCL. One worker owns the queue and cache. The original bytes or files remain authoritative. No directory is scanned implicitly.
+
+```python
+from resident import Search, PoCL
+
+worker = Search(PoCL())  # isolated CPU lab only
+try:
+    # Inject low pressure for a synthetic test, not a live system reading.
+    assert worker.count(b"ababa", b"aba", psi=0) == 2
+finally:
+    worker.clear()
+```
+
+`worker.files(paths, pattern, psi=sample)` reads trusted immutable regular files in bounded chunks and returns overlapping byte-match counts in file order. Patterns are 1–32 bytes. Matches can span reads but never cross files. Metadata checks detect common edits, not atomic snapshots.
+
+`pressure(text)` parses a supplied memory PSI sample. Missing, invalid or high pressure selects native search and releases cache entries. The 10% cutoff is an experimental policy, not a tuned threshold. The cache retains up to 1,024 content-keyed blocks and reserves space for query and output buffers within a 16 MiB application buffer ceiling. This excludes driver allocations and host memory. On a runtime error the worker disables the device and retries the current window on CPU if time remains. Deadlines are cooperative, not a way to interrupt a hung driver. Initialization errors propagate to the caller.
+
 ## Development
 
-On an isolated CPU test runner, run the contract tests with the Python standard library:
+Use the manual CPU workflow on an approved hosted runner. The full suite requires the PoCL CPU runtime, PyOpenCL and NumPy. With only the PoCL ICD visible, the test command is:
 
 ```sh
 python3 -B -m unittest discover -v -p 'test_*.py'
 ```
 
-The tests check byte-level correctness and simulated failures without opening a GPU. Timings compare two CPU implementations on synthetic data. They do not establish hardware compatibility or performance. The optional compute dependencies are listed in `requirements.in`, with pinned distributions in `requirements.txt`. Installing them does not enable GPU execution.
+The tests check byte-level correctness and simulated failures without opening a GPU. Synthetic timings include native search, fresh uploads and warm reuse on the same CPU. They do not establish hardware compatibility or performance. The optional compute dependencies are listed in `requirements.in`, with pinned distributions in `requirements.txt`. Installing them does not enable GPU execution.
 
 See the [validation protocol](docs/validation.md) for correctness cases and the [design plan](docs/plan.md) for failure handling and performance criteria. When proposing a workload, include a CPU baseline, the data that would cross the device boundary, and how to recover if the device becomes unavailable.
 
