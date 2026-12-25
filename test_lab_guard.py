@@ -42,3 +42,22 @@ class GuardTests(unittest.TestCase):
             with guard.session(self.sample, 10, 4096, lambda: calls.append('closed')):
                 guard.check(None, 11)
         self.assertEqual(calls, ['closed'])
+
+    def test_cpu_only_dry_run(self):
+        from resident import Search, PoCL
+        worker = None
+
+        def cleanup():
+            if worker is not None:
+                worker.clear()
+
+        guard = Guard(self.policy, opted_in=True)
+        with guard.session(self.sample, 10, 4096, cleanup):
+            worker = Search(PoCL(), budget=4096, block=128)
+            guard.check(self.sample, 10.25)
+            self.assertEqual(worker.count(b'ababa', b'aba', psi=0), 2)
+            self.assertEqual(worker.launches, 1)
+            guard.check(self.sample, 10.5)
+        self.assertEqual(worker.used, 0)
+        with self.assertRaises(PermissionError):
+            guard.check(self.sample, 11)
