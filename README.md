@@ -1,5 +1,24 @@
 # GPU Bridge
 
+## From any application (isolated lab only)
+
+Any language with a subprocess API can submit an overlapping UTF-8 search. No agent, daemon, network listener or application plugin is required. Use a private pipe and synthetic inputs:
+
+```sh
+printf '%s\n' '{"text":"ababa","patterns":["aba","ba"]}' | ./gpu-bridge route
+./gpu-bridge hotspots --approved-lab --samples 5
+```
+
+`route` consumes one line (64 KiB including newline), returns counts in order, `status`, `reason`, `seconds` and `saved_ms`. The example returns `[2,2]`. The standalone CLI never authorizes hardware. Bad requests exit 2; search failures exit 1. `hotspots` ranks visible Linux processes each second by short name, reporting 100% per occupied logical CPU. Names can collide or be sensitive. No command arguments, environment, process memory or files from other applications are inspected. Short tasks can be missed. A busy process alone has **unknown** eligibility; the application must supply a supported operation. Neither command redirects running programs.
+
+### Trusted one-shot supervisor
+
+A separately approved disposable GPU lab can call `workloads.one(binary_input, **policy)` with the same pipe format or `workloads.route(data, keys, **policy)` with immutable bytes (up to 1 MiB) and a tuple of patterns. Never take policy from the requesting app. Follow [trial controls](docs/trial.md) including an external watchdog. Use a fresh supervisor per approval; stop and quarantine on failures. Not for production or the limited local smoke check.
+
+The supervisor supplies `approved=True`, `limits` (lab_guard.Limits), a nonempty `runtime` fingerprint including the current driver, device and build, and three independently reviewed `Session(case, name, pairs)` records. Compute `case` at measurement time with `case_id(data, keys, limits, runtime)`. Only use independent, exact, fault-free sessions meeting the [plan](docs/plan.md); provenance and freshness must be verified externally. `pairs` is a tuple of 30–10,000 paired end-to-end (CPU ms, trial ms) tuples per session. Each must improve median time by at least 15% without worsening p95 by more than 5%. Memory-only wins are not used here.
+
+Passing cases use the guarded Linux batch search with bounded device block reuse inside one job and CPU verification. No cross-request VRAM retention. Missing evidence selects CPU. Recoverable trial failures use the native result within budget; cancellation or deadline exhaustion does not return partial results. `saved_ms` is the historical median of CPU session medians minus this verified call's elapsed time, not a simultaneous measurement. It can be negative and is null without verified offload. No qualifying hardware profiles ship with the project.
+
 GPU Bridge is an experimental Python project for deciding when a Linux application should move work or reusable data to a GPU. It starts with a practical question: **does the application finish sooner or use less system memory after paying for data transfers?**
 
 **Status: experimental.** The application and CLI use the CPU by default. A separate supervised Linux adapter has run a synthetic search on a physical GPU and matched the native result. That checks correctness, not speed, device compatibility or production readiness.

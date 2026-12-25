@@ -1,5 +1,7 @@
 import importlib.util
+import io
 import json
+import runpy
 import subprocess
 import sys
 import unittest
@@ -19,9 +21,14 @@ class Workloads(unittest.TestCase):
     def test_process_report(self):
         self.assertNotEqual(self.cli('hotspots').returncode, 0)
         self.assertNotEqual(self.cli('hotspots', '--approved-lab', '--samples', '0').returncode, 0)
-        result = self.cli('hotspots', '--approved-lab')
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn('top', json.loads(result.stdout))
+        snapshots = [{(1, 7): ('compiler', 10)}, {(1, 7): ('compiler', 60)}]
+        with patch.object(sys, 'argv', ['gpu-bridge', 'hotspots', '--approved-lab']), \
+             patch('workloads.snapshot', side_effect=snapshots) as snapshot, \
+             patch('workloads.sleep'), patch('workloads.monotonic', side_effect=[0., 1.]), \
+             patch('sys.stdout', new_callable=io.StringIO) as stdout:
+            runpy.run_path('gpu-bridge', run_name='__main__')
+        self.assertEqual(snapshot.call_count, 2)
+        self.assertEqual(json.loads(stdout.getvalue())['top'][0]['name'], 'compiler')
 
     def test_pid_reuse_and_multiple_cores(self):
         w = self.module()
@@ -64,4 +71,9 @@ class Workloads(unittest.TestCase):
             run.side_effect = TimeoutError()
             fallback = w.route(data, keys, sessions=records, **options)
             self.assertEqual((fallback['status'], fallback['counts']), ('native', [2]))
+            self.assertIsNone(fallback['saved_ms'])
+        with patch.dict(sys.modules, {'lab_linux': None}):
+            fallback = w.route(data, keys, sessions=records, **options)
+            self.assertEqual((fallback['status'], fallback['counts']), ('native', [2]))
+            self.assertEqual(fallback['reason'], 'trial-unavailable')
             self.assertIsNone(fallback['saved_ms'])

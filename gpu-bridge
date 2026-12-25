@@ -37,7 +37,26 @@ def main():
     screen = commands.add_parser('dashboard', allow_abbrev=False, help='show process statistics')
     screen.add_argument('--samples', type=int, default=1, help='1-60 samples, one second apart')
     screen.add_argument('--approved-lab', action='store_true', help='allow approved VRAM snapshots')
+    commands.add_parser('route', help='read one CPU-first JSON search from stdin')
+    hot = commands.add_parser('hotspots', allow_abbrev=False, help='rank visible Linux processes')
+    hot.add_argument('--approved-lab', required=True, action='store_true')
+    hot.add_argument('--samples', type=int, default=1, choices=range(1, 61), metavar='1-60')
     args = parser.parse_args()
+    if args.command == 'hotspots':
+        from workloads import hotspots
+        for row in hotspots(args.samples):
+            print(json.dumps(row), flush=True)
+        return
+    if args.command == 'route':
+        import sys
+        from workloads import one
+        try:
+            print(json.dumps(one(sys.stdin.buffer)))
+        except (ValueError, RecursionError):
+            parser.error('invalid search request')
+        except (TimeoutError, RuntimeError):
+            parser.exit(1, 'search failed\n')
+        return
     if args.command == 'worker':
         import sys
         from bridge_runtime import serve
