@@ -6,20 +6,19 @@ The current prototype reads video memory counters and contains a gated OpenCL ex
 
 ## Quick start
 
-On an isolated Linux development machine with Python 3 and a graphics driver that exposes `mem_info_vram_total` and `mem_info_vram_used` through sysfs, run the following from the repository root:
+On an explicitly approved disposable Linux lab machine, run this read-only diagnostic:
 
 ```sh
 python3 probe.py
 ```
 
-The default command reads counters and prints JSON. It needs no third-party Python packages, does not launch a compute kernel, and does not change system settings.
+It reports `total_mib` and `free_mib` for exactly one recognized graphics controller. A snapshot is not a reservation. The probe stops rather than guessing between devices. It does not launch a kernel. The old `--exercise` path is disabled; lab computation requires a supervisor.
 
-| Field | Meaning |
-| --- | --- |
-| `total_mib` | Total video memory reported by the driver, in MiB |
-| `free_mib` | Total minus reported usage at the time of the read, in MiB |
+## Hardware abstraction
 
-The probe expects exactly one matching counter set. If it finds none or more than one, it stops rather than guessing which device to use. Free memory is a snapshot, not a reservation or a guarantee that an allocation will succeed.
+The application works with byte counts and temperatures, not GPU model names. A trusted provider reads telemetry for a PCI address; a separate OpenCL worker must independently match that address and vendor. A new monitor does not require changes to search, caching or recovery. See the [provider contract](docs/trial.md#telemetry-providers) for dependencies and limits.
+
+Discovery is not approval. Native execution remains the default. No physical device is qualified, and shared memory is not counted as spare VRAM.
 
 ## How offloading would work
 

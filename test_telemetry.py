@@ -21,6 +21,7 @@ class Adapters(unittest.TestCase):
         self.root = Path(temp.name)
         self.device = self.root / SLOT
         self.device.mkdir()
+        (self.device / 'class').write_text('0x030000')
         self.vendor = self.device / 'vendor'
         self.vendor.write_text('0x8086')
         self.read = Mock(return_value=tm.Reading(SLOT, 4 << 20, 2 << 20, 42000))
@@ -56,6 +57,7 @@ class Adapters(unittest.TestCase):
     def test_nvml_lifecycle_and_identity(self):
         self.vendor.write_text('0x10de')
         api = Mock()
+        api.NVMLError = RuntimeError
         pci = SimpleNamespace(busId=b'00000000:12:01.0')
         api.nvmlDeviceGetPciInfo.return_value = pci
         api.nvmlDeviceGetMemoryInfo.return_value = SimpleNamespace(total=4096, free=1024)
@@ -79,9 +81,40 @@ class Adapters(unittest.TestCase):
             tm.resolve(SLOT, self.root).sample()
         other = self.root / OTHER
         other.mkdir()
+        (other / 'class').write_text('0x030200')
         (other / 'vendor').write_text('0x10de')
         with self.assertRaises(RuntimeError):
             probe.snapshot(self.root)
+
+    def test_probe_skips_malformed_sysfs_temperature(self):
+        self.vendor.write_text('0x1002')
+        (self.device / 'mem_info_vram_total').write_text('4194304')
+        (self.device / 'mem_info_vram_used').write_text('1048576')
+        hwmon = self.device / 'hwmon' / 'hwmon0'
+        hwmon.mkdir(parents=True)
+        (hwmon / 'temp1_input').write_text('invalid')
+        with patch.object(tm, '_temperature', wraps=tm._temperature) as temperature:
+            self.assertEqual(probe.snapshot(self.root), {'free_mib': 3, 'total_mib': 4})
+            temperature.assert_not_called()
+            with self.assertRaisesRegex(ValueError, 'invalid sensor reading'):
+                tm.resolve(SLOT, self.root).sample()
+            temperature.assert_called_once_with(self.device)
+
+    def test_probe_skips_malformed_nvml_temperature(self):
+        self.vendor.write_text('0x10de')
+        api = Mock()
+        api.NVMLError = RuntimeError
+        api.nvmlDeviceGetPciInfo.return_value = SimpleNamespace(busId=SLOT)
+        api.nvmlDeviceGetMemoryInfo.return_value = SimpleNamespace(total=4 << 20, free=3 << 20)
+        api.nvmlDeviceGetTemperature.return_value = 'invalid'
+        with patch.dict('sys.modules', pynvml=api):
+            self.assertEqual(probe.snapshot(self.root), {'free_mib': 3, 'total_mib': 4})
+            api.nvmlDeviceGetTemperature.assert_not_called()
+            api.nvmlShutdown.assert_called_once_with()
+            with self.assertRaisesRegex(ValueError, 'invalid GPU temperature'):
+                tm.resolve(SLOT, self.root).sample()
+            api.nvmlDeviceGetTemperature.assert_called_once()
+            self.assertEqual(api.nvmlShutdown.call_count, 2)
 
     def test_lab_routing_and_refusal(self):
         bound = tm.resolve(SLOT, self.root, (self.source,))
@@ -93,6 +126,22 @@ class Adapters(unittest.TestCase):
             self.assertEqual(trial.call_args.kwargs['read_sample']().temp, 42)
             trial.reset_mock()
             pick.side_effect = PermissionError('unsupported')
+            self.assertEqual(lab.run(b'aa', (b'a',), approved=True, limits=LIMITS), ([2], 'native'))
+            trial.assert_not_called()
+
+    def test_loss_after_start_stops_instead_of_rebinding(self):
+        bound = tm.resolve(SLOT, self.root, (self.source,))
+        self.read.side_effect = [self.read.return_value, OSError('lost')]
+        with patch.object(lab, 'resolve', return_value=bound), patch('candidate.execute') as compute:
+            with self.assertRaises(OSError):
+                lab.run(b'aa', (b'a',), approved=True, limits=LIMITS)
+            compute.assert_not_called()
+
+    def test_missing_optional_library_does_not_start_worker(self):
+        self.vendor.write_text('0x10de')
+        bound = tm.resolve(SLOT, self.root)
+        with patch.dict('sys.modules', pynvml=None), patch.object(lab, 'resolve', return_value=bound), \
+                patch.object(lab, 'lab_trial') as trial:
             self.assertEqual(lab.run(b'aa', (b'a',), approved=True, limits=LIMITS), ([2], 'native'))
             trial.assert_not_called()
 

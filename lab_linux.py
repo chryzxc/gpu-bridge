@@ -1,40 +1,12 @@
 """Opt-in Linux lab only. Importing this module does not touch a device."""
 from contextlib import contextmanager
-from pathlib import Path
-import re
+from functools import partial
 from time import monotonic
 from types import SimpleNamespace
 
-from candidate import lab_trial, validate
-from lab_guard import Limits, Sample
-
-
-def _slot(value):
-    if type(value) is not str or not re.fullmatch(r'[0-9a-f]{4}:[0-9a-f]{2}:[01][0-9a-f]\.[0-7]', value):
-        raise ValueError('expected a canonical PCI address')
-    return value
-
-
-def _counter(path):
-    text = path.read_text(encoding='ascii').strip()
-    if not text.isdecimal():
-        raise ValueError('invalid sensor reading')
-    return int(text)
-
-
-def _sample(slot, root=Path('/sys/bus/pci/devices')):
-    at = monotonic()
-    path = root / _slot(slot)
-    total = _counter(path / 'mem_info_vram_total')
-    used = _counter(path / 'mem_info_vram_used')
-    if not total or used > total:
-        raise ValueError('inconsistent counters')
-    # iterdir propagates I/O errors instead of silently omitting a sensor.
-    temperatures = [_counter(p) for folder in (path / 'hwmon').iterdir()
-                    for p in folder.iterdir() if re.fullmatch(r'temp[0-9]+_input', p.name)]
-    if not temperatures or min(temperatures) <= 0:
-        raise ValueError('missing temperature')
-    return Sample(slot, at, max(temperatures) / 1000, total - used)
+from candidate import lab_trial, native, number, validate
+from lab_guard import Limits
+from telemetry import DEFAULTS, _slot, resolve
 
 
 def _pci(device):
@@ -51,20 +23,23 @@ def _pci(device):
     return _slot('%04x:%02x:%02x.%x' % tuple(fields))
 
 
-def _select(cl, slot):
+def _select(cl, slot, vendor):
     _slot(slot)
     matches = [d for platform in cl.get_platforms() for d in platform.get_devices()
                if d.type == cl.device_type.GPU and d.available
                and 'cl_khr_pci_bus_info' in d.extensions.split() and _pci(d) == slot]
     if len(matches) != 1:
         raise PermissionError('expected one matching GPU')
-    return matches[0]
+    device = matches[0]
+    if device.vendor_id != vendor or device.host_unified_memory != 0:
+        raise PermissionError('wrong vendor or shared memory')
+    return device
 
 
 @contextmanager
-def _bind(slot):
+def _bind(slot, *, vendor):
     import pyopencl as cl
-    device = _select(cl, slot)
+    device = _select(cl, slot, vendor)
     ctx = cl.Context([device])
     queue = cl.CommandQueue(ctx, device)
     try:
@@ -77,7 +52,7 @@ def _bind(slot):
         queue.finish()
 
 
-def run(data, keys, *, limits, approved=False, cancel=None):
+def run(data, keys, *, limits, approved=False, cancel=None, providers=DEFAULTS):
     if approved is not True or type(limits) is not Limits:
         raise PermissionError('approved isolated lab required')
     validate(data, keys)
@@ -85,5 +60,24 @@ def run(data, keys, *, limits, approved=False, cancel=None):
         raise ValueError('invalid trial size')
     if cancel is not None and cancel.is_set():
         raise InterruptedError('cancelled')
-    return lab_trial(data, keys, factory=_bind, limits=limits, approved=True,
-                     read_sample=lambda: _sample(limits.device), cancel=cancel)
+    _slot(limits.device)
+    if not number(limits.duration) or limits.duration <= 0:
+        raise ValueError('invalid duration')
+    end = monotonic() + limits.duration
+    try:
+        binding = resolve(limits.device, providers=providers)
+        initial = binding.sample()
+    except (OSError, ImportError, ValueError):
+        # No trustworthy monitor: never start a worker. Later failures must
+        # propagate through the supervisor rather than switching providers.
+        return native(data, keys, end, cancel), 'native'
+
+    first = iter((initial,))
+
+    def read_sample():
+        sample = next(first, None)
+        return binding.sample() if sample is None else sample
+
+    factory = partial(_bind, vendor=binding.provider.vendor)
+    return lab_trial(data, keys, factory=factory, limits=limits, approved=True,
+                     read_sample=read_sample, cancel=cancel)
