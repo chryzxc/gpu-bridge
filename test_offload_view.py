@@ -29,6 +29,24 @@ class Monitor(unittest.TestCase):
   self.assertIn('51 CPU fallback',s)
   self.assertEqual(s.count('<tr><td>'),50)
   self.assertNotIn('http-equiv="refresh"',s)
+ def test_session_peaks_survive_suspend(self):
+  samples = [dict(sample=True,cpu=21,busy=75,used=18,temp=42),
+             dict(sample=True,cpu=12,busy=0,used=30,temp=39),
+             dict(sample=True,suspended=True,cpu=3)]
+  s=self.runlog(''.join(json.dumps(x)+'\n' for x in samples))
+  for text in ['3 host samples','GPU suspended','Peak CPU 21%', 'Peak GPU 75%',
+               'Peak VRAM 30 MiB','Peak temperature 42 °C','0 GPU verified']:
+   self.assertIn(text,s)
+ def test_missing_is_not_zero(self):
+  s=self.runlog('{"sample":true,"cpu":0,"busy":101,"used":-1,"temp":NaN}\n')
+  for text in ['Peak CPU 0%', 'Peak GPU —','Peak VRAM —','Peak temperature —']:
+   self.assertIn(text,s)
+  self.assertNotIn('101%',s)
+ def test_failures_survive_history_limit(self):
+  s=self.runlog('{"status":"timeout","seconds":5}\n{"status":"retry","seconds":1}\nbad\n'+
+                '{"status":"verified","seconds":0.1}\n'*51)
+  for text in ['51 GPU verified','3 unverified','Timeouts: 1','Failed trials: 1','Invalid or unknown: 1']:
+   self.assertIn(text,s)
  def test_idle(self):
   self.assertIn('No results',self.runlog(''))
 if __name__=='__main__':unittest.main()
