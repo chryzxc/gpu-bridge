@@ -12,7 +12,9 @@ def _pair(data, keys, reverse, cancel):
     results = {}
     for trial in ((True, False) if reverse else (False, True)):
         start = monotonic()
-        counts, route = execute(data, keys, trial_mode=trial, cancel=cancel)
+        # First-use CPU OpenCL compilation can exceed the normal search limit.
+        counts, route = execute(data, keys, trial_mode=trial, cancel=cancel,
+                                worker_limit=20, timeout=25)
         elapsed[trial] = (monotonic() - start) * 1000
         if route != ('verified' if trial else 'native'):
             raise RuntimeError('unverified calibration')
