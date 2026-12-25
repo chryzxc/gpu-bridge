@@ -30,6 +30,20 @@ flowchart TD
 
 For example, when comparing many images against one reference, the GPU could keep the reference in VRAM and return only the number of changed pixels per image. The application keeps the original so a failed upload or lost device never leaves the GPU holding the only copy. The decision to offload must account for setup, transfers and verification, not just computation time.
 
+## Command line
+
+From the repository root in an approved disposable CPU lab, use Python 3.10 or newer. Each command prints JSON and exits. Nothing runs in the background.
+
+```sh
+./gpu-bridge status
+./gpu-bridge search ababa aba ba
+./gpu-bridge benchmark
+```
+
+`status` reports the command’s policy, not live GPU utilization. `search` returns `{"route": "native", "counts": [2, 2]}` in pattern order. Use synthetic text only: command arguments may appear in shell history. Supply 1–16 patterns of 1–32 UTF-8 bytes each. `benchmark` reports the median of five verified native searches on synthetic data, excluding setup. It does not measure GPU performance or change routing.
+
+Only in a **separately approved GPU lab**, `./gpu-bridge detect --approved-lab` uses PyOpenCL to count visible GPUs with PCI information and how many report non-shared memory. It does not run a kernel, qualify devices or enable GPU execution. An unavailable runtime produces an error rather than a misleading count of zero.
+
 ## Application search
 
 This example counts overlapping matches in the approved CPU lab. Both `aba` and `ba` occur twice in `ababa`:
