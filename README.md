@@ -2,11 +2,37 @@
 
 GPU Bridge is an experimental Python project for deciding when a Linux application should move work or reusable data to a GPU. It starts with a practical question: **does the application finish sooner or use less system memory after paying for data transfers?**
 
-The current prototype reads video memory counters and contains a gated OpenCL experiment. It is not a drop-in RAM expansion, a system scheduler, or a production cache. GPU execution is disabled by default and no device profiles are enabled.
+## How it works
+
+An application submits a specific operation, such as counting matches in a block of text. **GPU Bridge does not redirect other Linux processes or turn video memory into system RAM.**
+
+**Today:** `Bridge.search()` runs on the CPU. Even in `auto` mode, the only alternative to native search is an explicitly enabled CPU lab experiment. It uses PoCL to run OpenCL on the CPU, not on a physical GPU.
+
+**Planned GPU routing:** The diagram shows how a qualified GPU could handle a request. Detecting a GPU alone would never enable this path.
+
+```mermaid
+flowchart TD
+    App[Application submits a supported operation] --> Gate{GPU approved, safe and faster for this workload?}
+    Gate -->|No or unknown| CPU[Run on CPU using original data]
+    Gate -->|Yes| Cache{Reusable copy in VRAM?}
+    Cache -->|Yes| GPU[Run on GPU]
+    Cache -->|No| Upload[Copy input to GPU]
+    Upload --> GPU
+    GPU --> Check{Result verified?}
+    Check -->|Yes| Result[Return result to application]
+    CPU --> Result
+    Upload -->|Failure| Retry{Safe to retry within deadline?}
+    GPU -->|Timeout or device loss| Retry
+    Check -->|No| Retry
+    Retry -->|Yes| CPU
+    Retry -->|No| Error[Return an error, not partial data]
+```
+
+For example, when comparing many images against one reference, the GPU could keep the reference in VRAM and return only the number of changed pixels per image. The application keeps the original so a failed upload or lost device never leaves the GPU holding the only copy. The decision to offload must account for setup, transfers and verification, not just computation time.
 
 ## Application search
 
-GPU Bridge only handles work an application explicitly submits. It does not redirect Linux processes. In the approved CPU lab:
+This example counts overlapping matches in the approved CPU lab. Both `aba` and `ba` occur twice in `ababa`:
 
 ```python
 from bridge import Bridge
@@ -37,9 +63,7 @@ The application works with byte counts and temperatures, not GPU model names. A 
 
 Discovery is not approval. Native execution remains the default. No physical device is qualified, and shared memory is not counted as spare VRAM.
 
-## How offloading would work
-
-Consider comparing a batch of images against one reference. A CPU implementation can stream the images one at a time. A GPU implementation could upload the reference once, reuse it for each comparison, and return just the count of changed pixels. That only helps if the saved work outweighs setup, copying and synchronization.
+## Current capabilities
 
 | Capability | Status |
 | --- | --- |
@@ -47,9 +71,7 @@ Consider comparing a batch of images against one reference. A CPU implementation
 | Compare a synthetic OpenCL operation with a CPU result | Experimental code; execution gated |
 | Count changed pixels in RGBA8 batches | CPU implementation in `rgba.py`; [evaluation protocol](docs/validation.md) |
 | Model admission, cancellation, deadlines and device loss | CPU-only model in `simulation.py`; no hardware access |
-| Cache disposable objects and recover from device loss | [Design](docs/plan.md) |
-
-Applications would opt in to specific operations. GPU Bridge will not move arbitrary processes, modify swap, or keep the only copy of important data in video memory.
+| Cache disposable objects and handle device loss | [Separate cache](docs/cache.md) with a CPU OpenCL backend and simulated device loss |
 
 ## Compare images on the CPU
 
