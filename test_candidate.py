@@ -2,8 +2,9 @@ import random
 import time
 import unittest
 from threading import Event, Timer
-from unittest.mock import patch
+from unittest.mock import mock_open, patch
 
+import candidate
 from candidate import Batch, Profile, execute, native, prefer_device, trial
 from resident import PoCL
 
@@ -69,6 +70,15 @@ class Candidate(unittest.TestCase):
             timer.join()
         with self.assertRaises(TimeoutError):
             execute(b'abc', (b'a',), trial_mode=True, worker=hung, timeout=0.1)
+
+    def test_peak_rss_proc_status(self):
+        with patch("builtins.open", mock_open(read_data="Name:\ttest\nVmHWM:\t1234 kB\n")):
+            self.assertEqual(candidate.peak_rss_kib(), 1234)
+        for status in ("Name:\ttest\n", "VmHWM:\tbad kB\n", "VmHWM:\t-1 kB\n"):
+            with patch("builtins.open", mock_open(read_data=status)):
+                self.assertIsNone(candidate.peak_rss_kib())
+        with patch("builtins.open", side_effect=OSError):
+            self.assertIsNone(candidate.peak_rss_kib())
 
     def test_benchmark(self):
         result = trial()
