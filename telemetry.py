@@ -87,9 +87,15 @@ def _query_nvml(path, nv, *, memory_only=False):
         nv.nvmlShutdown()
 
 
+def _intel(path, *, memory_only=False):
+    from intel_monitor import read
+    return read(path, memory_only=memory_only)
+
+
 DEFAULTS = (
     Provider(0x1002, _sysfs, memory=partial(_sysfs, memory_only=True)),
     Provider(0x10de, _nvml, memory=partial(_nvml, memory_only=True)),
+    Provider(0x8086, _intel, memory=partial(_intel, memory_only=True)),
 )
 
 
