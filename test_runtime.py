@@ -78,6 +78,19 @@ class RuntimeTests(unittest.TestCase):
             self.assertIn(label, dashboard)
         invoke('dashboard', '--samples', '0', code=2)
 
+    def test_approved_dashboard(self):
+        with patch('probe.snapshot', return_value={'free_mib': 50, 'total_mib': 100}) as sample,                 patch('sys.argv', [CLI, 'dashboard', '--approved-lab']),                 patch('sys.stdout', new_callable=io.StringIO) as out:
+            runpy.run_path(CLI, run_name='__main__')
+            sample.assert_called_once_with()
+            self.assertIn('50.0 / 100.0 MiB free', out.getvalue())
+
+    def test_worker_dashboard_and_reuse(self):
+        raw = invoke('worker', data=b'{"jobs":[["aa",["a"]],["aa",["a"]]]}\n{"dashboard":true}\n')
+        response, screen = map(json.loads, raw.splitlines())
+        self.assertEqual(response['counts'], [[2], [2]])
+        self.assertIn('Native jobs: 1', screen['dashboard'])
+        self.assertIn('Reused: 1', screen['dashboard'])
+
     def test_worker_failed_job(self):
         from bridge_runtime import serve
         out = io.StringIO()
