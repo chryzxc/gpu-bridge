@@ -21,7 +21,18 @@ def wrong(data, keys):
     return [0] * len(keys)
 
 
+def exit_after_result(data, keys):
+    import os
+    from multiprocessing.util import Finalize
+    Finalize(None, os._exit, args=(7,), exitpriority=10)
+    return [2]
+
+
 class Candidate(unittest.TestCase):
+    def test_abnormal_shutdown_discards_matching_result(self):
+        result = execute(b'aaa', (b'aa',), trial_mode=True, worker=exit_after_result)
+        self.assertEqual(result, ([2], 'retry'))
+
     def test_batch(self):
         engine = Batch(PoCL(), block=4096, budget=32768)
         self.addCleanup(engine.clear)
