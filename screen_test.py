@@ -1,11 +1,15 @@
 """Opt-in CPU screening on an isolated hosted runner, never hardware evidence."""
 import json
+import os
 import subprocess
 import unittest
 from pathlib import Path
 
 
 class SearchScreen(unittest.TestCase):
+    @unittest.skipUnless(os.getenv('BRIDGE_SCREEN_HOST') == 'github-hosted' and
+                         os.getenv('OCL_ICD_VENDORS') == '/etc/OpenCL/vendors/pocl.icd',
+                         'hosted CPU runner only')
     def test_application_screen(self):
         self.assertTrue(Path(__file__).with_name('screen.cjs').is_file(), 'Node screen missing')
         from candidate import trial
@@ -19,4 +23,9 @@ class SearchScreen(unittest.TestCase):
                 self.assertGreater(result[mode]['median_ms'], 0)
                 self.assertGreaterEqual(result[mode]['p95_ms'], result[mode]['median_ms'])
         print('NODE_SCREEN', json.dumps(cases), flush=True)
-        print('CPU_OPENCL_SCREEN', json.dumps(trial()), flush=True)
+        metrics = trial()  # trial rejects mismatched batch outputs.
+        self.assertEqual(set(metrics), {'native', 'cold', 'warm'})
+        for row in metrics.values():
+            self.assertGreater(row['median_ms'], 0)
+            self.assertGreaterEqual(row['p95_ms'], row['median_ms'])
+        print('CPU_OPENCL_SCREEN', json.dumps(metrics), flush=True)

@@ -11,6 +11,10 @@ printf '%s\n' '{"text":"ababa","patterns":["aba","ba"]}' | ./gpu-bridge route
 
 `route` consumes one line (64 KiB including newline), returns counts in order, `status`, `reason`, `seconds` and `saved_ms`. The example returns `[2,2]`. The standalone CLI never authorizes hardware. Bad requests exit 2; search failures exit 1. `hotspots` ranks visible Linux processes each second by short name, reporting 100% per occupied logical CPU. Names can collide or be sensitive. No command arguments, environment, process memory or files from other applications are inspected. Short tasks can be missed. A busy process alone has **unknown** eligibility; the application must supply a supported operation. Neither command redirects running programs.
 
+### Hosted search comparison
+
+The manual CPU workflow also requires Node.js 18+ and runs `screen_test.py` on the hosted runner. `screen.cjs` compares in-process Node search against one new CLI process per job, including serialization and startup. It alternates order across 30 pairs per synthetic fixture (logs, source, overlapping matches), checking each against known counts. `NODE_SCREEN` reports median and nearest-rank p95 in milliseconds. The separate `CPU_OPENCL_SCREEN` compares native, fresh upload and resident search on a different corpus using PoCL on CPU. See [measurement scope](docs/trial.md). Neither comparison qualifies hardware or changes routing.
+
 ### Trusted one-shot supervisor
 
 A separately approved disposable GPU lab can call `workloads.one(binary_input, **policy)` with the same pipe format or `workloads.route(data, keys, **policy)` with immutable bytes (up to 1 MiB) and a tuple of patterns. Never take policy from the requesting app. Follow [trial controls](docs/trial.md) including an external watchdog. Use a fresh supervisor per approval; stop and quarantine on failures. Not for production or the limited local smoke check.

@@ -37,4 +37,5 @@ jobs:
         env:
           OCL_ICD_VENDORS: /etc/OpenCL/vendors/pocl.icd
           POCL_MAX_PTHREAD_COUNT: '2'
+          BRIDGE_SCREEN_HOST: ${{ runner.environment }}
         run: /usr/bin/python3 -B -m unittest -v screen_test
