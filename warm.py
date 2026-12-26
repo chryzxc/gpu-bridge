@@ -450,11 +450,13 @@ class Router:
                     samples[key] = (job, cpu_ns)
             for job, cpu_ns in samples.values():
                 self.policy.record(job, cpu_ns, elapsed)
-        for (j, f, _, rec, stamp), value in zip(pending, actual):
+        # Equal candidate rows can share a mutable list. Complete from the
+        # independent references so a callback cannot change a peer's answer.
+        for _, f, result, rec, stamp in pending:
             rec.update(
-                route="verified", batch=len(actual), cold=cold, device_ns=elapsed
+                route="verified", batch=len(pending), cold=cold, device_ns=elapsed
             )
-            self._finish(f, value, rec, stamp)
+            self._finish(f, result, rec, stamp)
 
     def _native_batch(self, pending, reason, **details):
         for _, f, result, record, stamp in pending:

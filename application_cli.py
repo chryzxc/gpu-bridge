@@ -135,7 +135,8 @@ def execute(groups, backend, device, approved):
 
         rows = isolated(_cpu_worker, (groups,), monotonic() + 15, 14)
         if exact(rows, expected):
-            return rows, "pocl"
+            # Child rows can alias even when all their values are correct.
+            return expected, "pocl"
     return expected, "native"
 
 

@@ -9,6 +9,24 @@ from warm_lab import run
 
 
 class Lab(unittest.TestCase):
+    def test_verified_groups_do_not_share_child_storage(self):
+        limits = Limits("0000:12:01.0", 65, 0.5, 8 << 20, 2 << 30, 5)
+        job = Job("search", b"aaa", keys=(b"aa",))
+        row = [[2]]
+
+        def sample():
+            return Sample(limits.device, monotonic(), 30, 4 << 30)
+
+        with patch("warm_lab.isolated", return_value=[row, row]):
+            results, status = run(
+                ((job,), (job,)), limits=limits, approved=True, factory=cpu, sample=sample
+            )
+        self.assertEqual(status, "verified")
+        self.assertEqual(results, [[[2]], [[2]]])
+        results[0][0].clear()
+        self.assertEqual(results[1][0], [2])
+        self.assertEqual(row, [[2]])
+
     def test_supervision(self):
         limits = Limits("0000:12:01.0", 65, 0.5, 8 << 20, 2 << 30, 5)
         jobs = ((Job("sum", b"abc"),), (Job("diff", bytes(4), bytes(4)),))

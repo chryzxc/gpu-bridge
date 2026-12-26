@@ -6,7 +6,7 @@
 
 What fraction of a representative batch is spent comparing pixels, rather than launching the browser, waiting for network responses, decoding images or writing results? Use only synthetic inputs on an approved independent runner. Record the stages separately and keep their sum consistent with elapsed time; report overlap explicitly. Do not upload private screenshots or traces.
 
-If removing the comparison entirely would save less than 15% of elapsed time and the replaceable buffers cannot account for 20% of peak host memory, stop here. Even an ideal offload would miss both targets. If the data is inconclusive, record that rather than assuming the GPU helps. Synthetic gains alone cannot justify integration.
+If removing the comparison entirely would save less than 15% of elapsed time and the replaceable buffers cannot account for 20% of peak host memory, stop here. These are feasibility cutoffs, not acceptance criteria. Clearing one only justifies further investigation; latency claims must meet the stricter [whole-application screen](qualification.md). If the data is inconclusive, record that rather than assuming the GPU helps. Synthetic gains alone cannot justify integration.
 
 ## Exact result contract
 

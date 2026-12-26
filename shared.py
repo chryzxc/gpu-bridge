@@ -138,7 +138,7 @@ def receive(sock, *, end=None):
 
 def exchange(path, request):
     start = perf_counter_ns()
-    frame = json.dumps(request).encode() + b"\n"
+    frame = json.dumps(request, allow_nan=False).encode() + b"\n"
     if len(frame) > FRAME_LIMIT:
         raise ValueError("invalid frame")
     encoded = perf_counter_ns()
@@ -150,11 +150,11 @@ def exchange(path, request):
         sock.sendall(frame)
         payload = receive(sock, end=end)
     received = perf_counter_ns()
-    reply = json.loads(payload)
+    reply = decode_request(payload)
     decoded = perf_counter_ns()
     # Only this side observes the round trip. Never attribute the difference
     # from server total to transport alone, or use it as a CPU savings claim.
-    if isinstance(reply, dict) and isinstance(reply.get("receipt"), dict):
+    if isinstance(reply.get("receipt"), dict):
         reply["receipt"].update(
             client_ns=decoded - start,
             client_encode_ns=encoded - start,
@@ -252,7 +252,7 @@ def register(commands):
     c = commands.add_parser("send", allow_abbrev=False)
     c.add_argument("path")
     c.add_argument("mode", choices=["logs", "rgba", "json", "status", "stop", "watch"])
-    c.add_argument("patterns", nargs="*")
+    c.add_argument("patterns", nargs="*", help="logs only: 1-16 patterns of 1-32 UTF-8 bytes each")
     c.add_argument(
         "--receipt", action="store_true", help="include routing and timing for this job"
     )
@@ -273,6 +273,14 @@ def dispatch(args, parser):
         mode = args.mode
         if args.receipt and mode not in ("json", "logs", "rgba"):
             parser.error("--receipt requires a job")
+        if mode == "logs":
+            if not 1 <= len(args.patterns) <= 16:
+                parser.error("logs requires 1-16 patterns")
+            patterns = [pattern.encode("utf-8") for pattern in args.patterns]
+            if any(not 1 <= len(pattern) <= 32 for pattern in patterns):
+                parser.error("each pattern must be 1-32 UTF-8 bytes")
+        elif args.patterns:
+            parser.error("only logs accepts patterns")
         if mode == "watch":
             from time import sleep
 
@@ -300,7 +308,7 @@ def dispatch(args, parser):
                 request = {
                     "op": "search",
                     "data": data.hex(),
-                    "keys": [k.encode().hex() for k in args.patterns],
+                    "keys": [pattern.hex() for pattern in patterns],
                 }
             else:
                 half = len(data) // 2

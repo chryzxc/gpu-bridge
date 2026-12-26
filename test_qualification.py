@@ -52,6 +52,16 @@ class Qualification(unittest.TestCase):
                      b'{"sessions":[]}' + b' ' * (4 << 20)):
             self.cli(data, 2)
 
+    def test_nonstandard_numbers_are_framing_errors_not_failed_evidence(self):
+        for data in (b'{"sessions":NaN}', b'{"sessions":[Infinity]}',
+                     b'{"sessions":[{"cold":[{"total_ns":-Infinity}]}]}'):
+            with self.subTest(data=data):
+                self.cli(data, 2)
+        # A quoted label is valid JSON, even when the name resembles a number.
+        cases = sessions()
+        cases[0]["id"] = "NaN"
+        self.cli(json.dumps({"sessions": cases}).encode(), 0)
+
     def test_one_order_cannot_carry_the_other(self):
         cases = sessions()
         phase_rows = cases[0]["warm"]

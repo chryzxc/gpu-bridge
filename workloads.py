@@ -1,5 +1,4 @@
 """Linux observations and single-request adapters. No implicit hardware access."""
-import json
 import os
 import re
 from collections import Counter
@@ -11,6 +10,7 @@ from time import monotonic, sleep
 
 from candidate import native, number, validate, workload_id
 from lab_guard import Limits
+from warm_io import decode_request
 
 
 def snapshot():
@@ -132,8 +132,8 @@ def one(source, **policy):
     raw = source.readline(65537)
     if len(raw) > 65536:
         raise ValueError('oversized input')
-    job = json.loads(raw.decode('utf-8'))
-    if (type(job) is not dict or set(job) != {'text', 'patterns'} or
+    job = decode_request(raw)
+    if (set(job) != {'text', 'patterns'} or
             type(job['text']) is not str or type(job['patterns']) is not list or
             not all(type(p) is str for p in job['patterns'])):
         raise ValueError('invalid search')

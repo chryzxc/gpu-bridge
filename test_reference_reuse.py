@@ -80,6 +80,35 @@ class ReferenceReuse(unittest.TestCase):
                 group[0][1].result(1)
             self.assertEqual(group[1][1].result(1), [1])
 
+    def test_verified_search_results_are_independent_of_the_backend(self):
+        a = Job("search", b"aba", keys=(b"a",))
+        b = Job("search", b"bab", keys=(b"b",))
+        group = batch(a, b)
+        first, second = [row[1] for row in group]
+        counts = [2]
+        rows = [counts, counts]
+
+        class Candidate:
+            def run(self, jobs):
+                return rows
+
+            def close(self):
+                pass
+
+        # A callback runs before the next future is completed. Even when
+        # equal answers share storage in the backend, clients must not.
+        first.add_done_callback(lambda f: f.result().clear())
+        with Router(Candidate, calibrate=True, retain=True) as router:
+            router._process(group)
+            self.assertEqual(first.result(1), [])
+            self.assertEqual(second.result(1), [2])
+            self.assertEqual(counts, [2])
+            counts.clear()
+            self.assertEqual(second.result(1), [2])
+            for future in (first, second):
+                self.assertEqual(future.receipt["route"], "verified")
+                self.assertEqual(future.receipt["batch"], 2)
+
     def test_callback_cannot_poison_later_search_results(self):
         job = Job("search", b"aaaa", keys=(b"aa",))
         group = batch(job, job)
@@ -88,6 +117,18 @@ class ReferenceReuse(unittest.TestCase):
             router._process(group)
             self.assertEqual(group[1][1].result(1), [3])
             self.assertEqual(group[1][1].receipt["reason"], "reused")
+
+    def test_verified_batch_does_not_return_shared_child_lists(self):
+        job = Job("search", b"aaa", keys=(b"aa",))
+        counts = [2]
+        child_rows = [[counts, counts]]
+        with patch("candidate.isolated", return_value=child_rows):
+            results, route = execute(((job, job),), "pocl", None, True)
+        self.assertEqual(route, "pocl")
+        self.assertEqual(results, [[[2], [2]]])
+        results[0][0].clear()
+        self.assertEqual(results[0][1], [2])
+        self.assertEqual(counts, [2])
 
     def test_only_identical_non_search_operations_share_work(self):
         data = bytes(range(8))

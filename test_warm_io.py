@@ -19,6 +19,16 @@ class Adapters(unittest.TestCase):
             [{"result": 3}, {"result": [2]}, {"error": "invalid request"}],
         )
 
+    def test_byte_frames_require_utf8_without_encoding_autodetection(self):
+        from warm_io import decode_request
+
+        text = '{"source":"π"}'
+        for container in (bytes, bytearray):
+            self.assertEqual(decode_request(container(text.encode())), {"source": "π"})
+            for encoding in ("utf-16", "utf-16-le", "utf-32", "utf-8-sig"):
+                with self.subTest(encoding=encoding), self.assertRaises(ValueError):
+                    decode_request(container(text.encode(encoding)))
+
     def test_media(self):
         a = png(2, 2, bytes(range(16)))
         b = png(2, 2, bytes(16))

@@ -69,6 +69,19 @@ class RuntimeTests(unittest.TestCase):
         self.assertEqual(results[3]['rejected'], 2)
         self.assertGreaterEqual(results[3]['last_ms'], 0)
 
+    def test_repeated_fields_reject_whole_line_without_losing_next_job(self):
+        from bridge_runtime import serve
+        out = io.StringIO()
+        data = (b'{"jobs":[],"jobs":[["hidden",["h"]]]}\n'
+                b'{"stats":false,"stats":true}\n'
+                b'{"jobs":[["aba",["a","a"]]]}\n{"stats":true}\n')
+        self.assertEqual(serve(io.BytesIO(data), out), 0)
+        first, second, result, stats = map(json.loads, out.getvalue().splitlines())
+        self.assertEqual([first, second], [{'error': 'invalid request'}] * 2)
+        self.assertEqual(result, {'counts': [[2, 2]]})
+        self.assertEqual((stats['native'], stats['rejected']), (1, 2))
+        self.assertNotIn('hidden', out.getvalue())
+
     def test_oversize_closes_worker(self):
         self.assertIn('too large', invoke('worker', data=b'x' * 65537 + b'\n', code=2))
 

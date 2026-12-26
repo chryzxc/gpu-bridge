@@ -55,8 +55,17 @@ def _unique_fields(pairs):
     return obj
 
 
+def _reject_constant(_value):
+    # The default decoder accepts NaN and signed infinities outside strings.
+    raise ValueError("invalid JSON number")
+
+
 def decode_request(line):
-    obj = json.loads(line, object_pairs_hook=_unique_fields)
+    # The wire format is UTF-8. Passing bytes straight to json.loads also
+    # accepts UTF-16/32, whose framing does not match byte-delimited pipes.
+    if isinstance(line, (bytes, bytearray)):
+        line = line.decode("utf-8")
+    obj = json.loads(line, object_pairs_hook=_unique_fields, parse_constant=_reject_constant)
     if type(obj) is not dict:
         raise ValueError("expected object")
     return obj

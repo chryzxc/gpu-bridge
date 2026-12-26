@@ -88,4 +88,5 @@ def run(groups, *, limits, approved=False, cancel=None, factory=None, sample=Non
         )
         monitor()
     checkpoint(end, cancel)
-    return (actual, "verified") if exact(actual, expected) else (expected, "native")
+    # Value equality does not guarantee independent lists across groups.
+    return expected, "verified" if exact(actual, expected) else "native"

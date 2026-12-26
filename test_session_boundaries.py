@@ -76,6 +76,33 @@ class Boundaries(unittest.TestCase):
             self.assertEqual(sock.settimeout.call_args.args, (2,))
             sock.recv.assert_not_called()
 
+    def test_client_rejects_ambiguous_replies_before_attaching_timing(self):
+        invalid = (
+            b'{"result":1,"result":2}\n',
+            b'{"receipt":{"route":"cpu","r\\u006fute":"verified"}}\n',
+            b'{"result":NaN}\n',
+            b'[]\n',
+            '{"result":1}\n'.encode("utf-16-be"),
+            b'\xef\xbb\xbf{"result":1}\n',
+        )
+        with patch("shared.socket.socket") as create:
+            sock = create.return_value.__enter__.return_value
+            for frame in invalid:
+                sock.recv.return_value = frame
+                with self.subTest(frame=frame), self.assertRaises(ValueError):
+                    exchange("queue", {"status": True})
+            sock.recv.return_value = b'{"result":1,"receipt":{"route":"cpu"}}\n'
+            reply = exchange("queue", {"op": "sum", "data": "01", "receipt": True})
+            self.assertEqual(reply["result"], 1)
+            self.assertEqual(reply["receipt"]["route"], "cpu")
+            self.assertGreaterEqual(reply["receipt"]["client_ns"], 0)
+
+    def test_client_does_not_send_nonstandard_numbers(self):
+        with patch("shared.socket.socket") as create:
+            with self.assertRaises(ValueError):
+                exchange("queue", {"data": float("inf")})
+            create.assert_not_called()
+
     def test_oversized_frame_does_not_open_a_connection(self):
         with patch("shared.socket.socket") as create:
             with self.assertRaises(ValueError):
@@ -95,6 +122,18 @@ class Boundaries(unittest.TestCase):
         before = worker.budget.remaining()
         with self.assertRaises(RuntimeError):
             worker.run([Job("sum", b"a")])
+        self.assertEqual(worker.budget.remaining(), before)
+        self.assertTrue(worker.fault.is_set())
+        worker.pipe.send.assert_not_called()
+
+    def test_child_exit_at_commit_blocks_debit_and_send(self):
+        worker = self.worker()
+        worker.process.is_alive.side_effect = [True, False]
+        before = worker.budget.remaining()
+        with patch("shared_worker.monotonic", return_value=worker.sample_at):
+            with self.assertRaisesRegex(RuntimeError, "worker exited"):
+                worker.run([Job("sum", b"a")])
+        self.assertEqual(worker.process.is_alive.call_count, 2)
         self.assertEqual(worker.budget.remaining(), before)
         self.assertTrue(worker.fault.is_set())
         worker.pipe.send.assert_not_called()

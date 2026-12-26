@@ -39,6 +39,41 @@ class CommandTests(unittest.TestCase):
     def test_invalid_pattern(self):
         self.assertIn('patterns', self.invoke('search', 'x', 'y' * 33, code=2))
 
+    def test_send_rejects_bad_patterns_before_reading_or_contacting_session(self):
+        invalid = [(mode, 'extra') for mode in ('stop', 'watch', 'status', 'json', 'rgba')]
+        invalid.extend([('logs',), ('logs', ''), ('logs', 'é' * 17), ('logs', *(['x'] * 17))])
+        for args in invalid:
+            with (
+                self.subTest(args=args),
+                patch('sys.argv', [CLI, 'send', 'queue', *args]),
+                patch('sys.stdin') as stdin,
+                patch('sys.stderr', new_callable=io.StringIO),
+                patch('sys.stdout', new_callable=io.StringIO) as out,
+                patch('shared.exchange', return_value={'remaining_s': 0}) as exchange,
+            ):
+                with self.assertRaises(SystemExit) as error:
+                    runpy.run_path(CLI, run_name='__main__')
+                self.assertEqual(error.exception.code, 2)
+                self.assertEqual(out.getvalue(), '')
+                stdin.buffer.read.assert_not_called()
+                stdin.buffer.readline.assert_not_called()
+                exchange.assert_not_called()
+
+    def test_send_logs_accepts_full_pattern_count_and_utf8_byte_limit(self):
+        patterns = ['é' * 16] + ['x'] * 15
+        with (
+            patch('sys.argv', [CLI, 'send', 'queue', 'logs', *patterns, '--receipt']),
+            patch('sys.stdin') as stdin,
+            patch('sys.stdout', new_callable=io.StringIO),
+            patch('shared.exchange', return_value={'result': [0] * 16}) as exchange,
+        ):
+            stdin.buffer.read.return_value = b'a'
+            runpy.run_path(CLI, run_name='__main__')
+            exchange.assert_called_once_with('queue', {
+                'op': 'search', 'data': '61', 'receipt': True,
+                'keys': [pattern.encode().hex() for pattern in patterns],
+            })
+
     def test_no_enable_switch(self):
         self.invoke('enable', code=2)
 

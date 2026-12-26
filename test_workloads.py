@@ -46,6 +46,15 @@ class Workloads(unittest.TestCase):
         for bad in ('{}', 'x' * 65537, '{"text":"a","patterns":["a"],"approved":true}'):
             self.assertEqual(self.cli('route', text=bad).returncode, 2)
 
+    def test_ambiguous_requests_never_reach_search(self):
+        w = self.module()
+        with patch.object(w, 'route') as dispatch:
+            for line in (b'{"text":"hidden","text":"ok","patterns":["o"]}',
+                         b'{"text":"ab","patterns":["a"],"p\\u0061tterns":["b"]}'):
+                with self.assertRaises(ValueError):
+                    w.one(io.BytesIO(line))
+            dispatch.assert_not_called()
+
     def test_lab_gate(self):
         w = self.module()
         from lab_guard import Limits

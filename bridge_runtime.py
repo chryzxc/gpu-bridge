@@ -4,6 +4,7 @@ from time import monotonic, process_time
 
 from bridge import Bridge
 from candidate import peak_rss_kib, validate
+from warm_io import decode_request
 
 LIMIT = 65536
 
@@ -87,8 +88,8 @@ def serve(source, output):
             print(json.dumps({'error': 'request too large'}), file=output, flush=True)
             return 2
         try:
-            request = json.loads(line.decode('utf-8'))
-            if not isinstance(request, dict) or len(request) != 1:
+            request = decode_request(line)
+            if len(request) != 1:
                 raise ValueError('invalid request')
             if request.get('stats') is True:
                 reply = scheduler.stats()

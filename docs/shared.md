@@ -11,7 +11,11 @@ printf '%s\n' '{"op":"sum","data":"0102"}' | ./gpu-bridge send "$Q" json
 ./gpu-bridge send "$Q" stop
 ```
 
+Only `logs` accepts positional patterns: provide 1–16, each 1–32 bytes after UTF-8 encoding. Invalid patterns or extra arguments such as `stop extra` cause exit 2 before the client reads stdin or contacts the session.
+
 The first command counts overlapping UTF-8 patterns in up to 1 MiB of bytes. The second compares two concatenated equal-length raw RGBA frames (up to 1 MiB each), not PNG files. The third takes one `run` job. A successful request returns `result` or binary `hex`. A nonzero exit is not a valid result. Programs can also call `shared.exchange(path, request)` directly or send one newline-terminated JSON object per Unix stream connection. Status and stop use `{"status":true}` and `{"stop":true}`.
+
+Requests and replies must be UTF-8 JSON objects without a byte-order mark. The broker rejects duplicate keys and unquoted `NaN`, `Infinity` or `-Infinity` in requests. `exchange` checks replies by the same rules, including nested receipts. If the reply fails these checks, `exchange` raises `ValueError`. That does not mean the request was never processed.
 
 Each encoded frame, including its newline, is limited to 4 MiB plus 4 KiB. `exchange` shares one 12-second socket budget across connect, send and reply reads. Encoding and decoding are outside that deadline. The server allows one second to read a request, up to 11 seconds to wait for its job and a separate second to send a reply. A client timeout does not prove the job never started. A server wait timeout cancels queued work or requests a session stop if the job is still running. A worker exit observed before the GPU debit blocks the send; one detected with a buffered reply invalidates the reply without a refund. These checks cannot predict a later exit.
 
@@ -30,7 +34,7 @@ The usual `result` or `hex` stays at the top level. The optional `receipt` descr
 | Field | Interpretation |
 | --- | --- |
 | `backend` | Configured session: `native`, `pocl` (CPU OpenCL) or `gpu`. Not proof of execution. |
-| `route` | `cpu` returns the native answer. `verified` returns a matching candidate and still pays for CPU verification. |
+| `route` | `cpu` means no candidate was accepted. `verified` means the candidate matched the CPU answer exactly. Both return the CPU value so callers never share a mutable list with the backend or another job. |
 | `reason` | `calibration` or `qualified` for a verified candidate. CPU reasons include `native-only`, `not-faster`, `budget`, `shortcut`, `reused`, `stopped`, `fallback` (failed attempt) and `fault` (offload disabled). |
 | `op`, `bytes` | Operation and first input length only. Not the total budget charge. |
 | `queue_ns`, `cpu_ns`, `total_ns` | Time before native work, native wall time, and overall server time since submission. Socket transport is excluded. |
