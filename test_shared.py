@@ -14,7 +14,58 @@ def stalled(pipe, backend, slot):
     sleep(30)
 
 
+def early_exit(pipe, backend, slot):
+    pipe.close()
+
+
 class Shared(unittest.TestCase):
+    def test_child_exit(self):
+        with Session("pocl", approved=True, seconds=10, target=early_exit) as s:
+            self.assertEqual(s.submit(Job("sum", b"a")).result(3), 97)
+            self.assertTrue(s.status()["failed"])
+
+    def test_stop_before_launch(self):
+        from threading import Event
+        from unittest.mock import patch
+
+        started, release = Event(), Event()
+
+        def slow(job):
+            started.set()
+            release.wait(2)
+            return 97
+
+        with (
+            patch("warm.native", slow),
+            Session("pocl", approved=True, seconds=10, target=early_exit) as s,
+        ):
+            first = s.submit(Job("sum", b"a"))
+            self.assertTrue(started.wait(1))
+            second = s.submit(Job("sum", b"a"))
+            s.cancel()
+            release.set()
+            self.assertEqual([first.result(2), second.result(2)], [97, 97])
+            self.assertEqual(s.worker.starts, 0)
+
+    def test_handler_timeout(self):
+        import socket
+        from concurrent.futures import Future
+        from threading import Semaphore
+        from unittest.mock import Mock
+
+        from shared import handle
+
+        future = Future()
+        future.result = Mock(side_effect=TimeoutError)
+        session = Mock()
+        session.submit.return_value = future
+        left, right = socket.socketpair()
+        with right:
+            right.sendall(b'{"op":"sum","data":"61"}\n')
+            handle(left, session, Semaphore())
+            self.assertIn(b"error", right.recv(128))
+        self.assertTrue(future.cancelled())
+
     def test_clients(self):
         with subprocess.Popen(
             [sys.executable, "gpu-bridge", "session", "--seconds", "10"],
