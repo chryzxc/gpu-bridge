@@ -1,0 +1,177 @@
+"""Batch input is data only. No command or path is taken from the pipe."""
+
+import json
+import shutil
+import sys
+import zlib
+from contextlib import ExitStack
+from importlib.util import find_spec
+from pathlib import Path
+from time import monotonic, perf_counter_ns
+
+from warm import MAX, OPS, Job, exact, native
+from warm_io import parse_job
+
+
+def register(commands):
+    commands.add_parser(
+        "doctor", help="check optional dependencies without probing devices"
+    )
+    cmd = commands.add_parser(
+        "run", allow_abbrev=False, help="read 1-64 JSON lines through EOF"
+    )
+    cmd.add_argument("--backend", choices=("native", "pocl", "gpu"), default="native")
+    cmd.add_argument(
+        "--approved-lab",
+        action="store_true",
+        help="confirm isolated lab approval; GPU also requires an external five-second watchdog",
+    )
+    cmd.add_argument("--device", help="approved canonical PCI address (GPU only)")
+    compare = commands.add_parser(
+        "compare", help="compare two PNG files exactly on CPU"
+    )
+    compare.add_argument("before")
+    compare.add_argument("after")
+
+
+def doctor():
+    return {
+        "device_probe": False,
+        "default": "native",
+        "png": find_spec("PIL") is not None,
+        "ffmpeg": shutil.which("ffmpeg") is not None,
+        "pyopencl": find_spec("pyopencl") is not None,
+        "numpy": find_spec("numpy") is not None,
+        "operations": [*OPS, "compress", "decompress"],
+    }
+
+
+def compare(before, after):
+    from PIL import Image
+
+    with ExitStack() as stack:
+        images = []
+        for name in (before, after):
+            path = Path(name)
+            if not path.is_file() or path.stat().st_size > 40 * MAX:
+                raise ValueError("file size")
+            im = stack.enter_context(Image.open(path, formats=["PNG"]))
+            if (
+                max(im.size) > 8192
+                or im.width * im.height > 9_000_000
+                or getattr(im, "n_frames", None) != 1
+            ):
+                raise ValueError("image dimensions")
+            images.append(im)
+        a, b = images
+        if a.size != b.size:
+            raise ValueError("different dimensions")
+        stride = MAX // (4 * a.width)
+        count = 0
+        for y in range(0, a.height, stride):
+            box = (0, y, a.width, min(a.height, y + stride))
+            left, right = (im.crop(box).convert("RGBA").tobytes() for im in images)
+            count += native(Job("diff", left, right))
+        return {
+            "route": "native",
+            "different_pixels": count,
+            "pixels": a.width * a.height,
+            "identical": not count,
+        }
+
+
+def collect(stream):
+    jobs = []
+    remaining = 5 * MAX
+    output = 0
+    while line := stream.readline(remaining + 1):
+        remaining -= len(line)
+        if remaining < 0 or len(jobs) >= 64:
+            raise ValueError("batch limit")
+        j, _ = parse_job(line)
+        if j.op == "resize":
+            output += 4 * j.dims[2] * j.dims[3]
+        if j.op == "decompress":
+            output += MAX
+        if j.op == "compress":
+            output += len(j.data) + 1024
+        if output > 4 * MAX:
+            raise ValueError("output limit")
+        jobs.append(j)
+    if not jobs:
+        raise ValueError("empty")
+    return tuple(tuple(jobs[i : i + 4]) for i in range(0, len(jobs), 4))
+
+
+def _cpu_worker(groups):
+    from resident import PoCL
+    from warm_cl import Engine
+
+    engine = Engine(PoCL())
+    try:
+        return [engine.run(group) for group in groups]
+    finally:
+        engine.close()
+
+
+def execute(groups, backend, device, approved):
+    if backend != "native" and approved is not True:
+        raise ValueError("lab approval required")
+    if backend != "gpu" and device is not None:
+        raise ValueError("unexpected device")
+    if backend != "native" and any(j.op not in OPS for group in groups for j in group):
+        raise ValueError("native only")
+    if backend == "gpu":
+        from lab_guard import Limits
+        from telemetry import _slot
+        from warm_lab import run
+
+        limits = Limits(_slot(device), 65, 0.5, 8 << 20, 2 << 30, 4)
+        rows, status = run(groups, limits=limits, approved=approved)
+        return rows, "gpu" if status == "verified" else "native"
+    expected = [[native(j) for j in group] for group in groups]
+    if backend == "pocl":
+        from candidate import isolated
+
+        rows = isolated(_cpu_worker, (groups,), monotonic() + 15, 14)
+        if exact(rows, expected):
+            return rows, "pocl"
+    return expected, "native"
+
+
+def dispatch(args, parser):
+    start = perf_counter_ns()
+    try:
+        if args.command == "doctor":
+            report = doctor()
+        elif args.command == "compare":
+            report = compare(args.before, args.after)
+        else:
+            if args.backend != "native" and not args.approved_lab:
+                parser.error("OpenCL requires --approved-lab")
+            if args.backend == "gpu":
+                from telemetry import _slot
+
+                _slot(args.device)
+            groups = collect(sys.stdin.buffer)
+            rows, route = execute(groups, args.backend, args.device, args.approved_lab)
+            report = {
+                "route": route,
+                "requested": args.backend,
+                "fallback": route != args.backend,
+                "results": [
+                    {"hex": v.hex()} if type(v) is bytes else v
+                    for row in rows
+                    for v in row
+                ],
+            }
+    except (ValueError, KeyError, TypeError, RecursionError, zlib.error):
+        parser.error("invalid input, dimensions, device or batch limit")
+    except ImportError:
+        parser.exit(1, "missing dependency; see gpu-bridge doctor\n")
+    except Exception:  # noqa: BLE001 - do not leak paths or hardware identifiers
+        parser.exit(
+            1, "operation stopped; check files, dependencies and lab safety limits\n"
+        )
+    report["elapsed_ns"] = perf_counter_ns() - start
+    print(json.dumps(report))

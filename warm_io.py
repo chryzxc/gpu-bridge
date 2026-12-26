@@ -48,7 +48,7 @@ def frames(router, stream, dims):
             yield f.result()
 
 
-def request(router, line):
+def parse_job(line):
     obj = json.loads(line)
     if not isinstance(obj, dict) or set(obj) - {
         "op",
@@ -70,7 +70,15 @@ def request(router, line):
         tuple(bytes.fromhex(k) for k in keys),
         tuple(dims),
     )
-    result = router.submit(job, source=obj.get("source", "stdio")).result()
+    source = obj.get("source", "stdio")
+    if type(source) is not str or not 1 <= len(source) <= 64:
+        raise ValueError("source")
+    return job, source
+
+
+def request(router, line):
+    job, source = parse_job(line)
+    result = router.submit(job, source=source).result()
     return {"hex": result.hex()} if type(result) is bytes else {"result": result}
 
 

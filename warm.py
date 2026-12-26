@@ -25,7 +25,9 @@ class Job:
             type(self.op) is not str
             or self.op not in OPS + ("compress", "decompress")
             or type(self.data) is not bytes
-            or not 0 < len(self.data) <= MAX
+            or not 0
+            < len(self.data)
+            <= (MAX + 1024 if self.op == "decompress" else MAX)
             or type(self.other) is not bytes
             or type(self.keys) is not tuple
             or type(self.dims) is not tuple

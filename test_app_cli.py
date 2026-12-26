@@ -83,6 +83,25 @@ class Application(unittest.TestCase):
             im.crop((0, 0, 1, 1)).save(b)
             self.cli("compare", a, b, code=2)
 
+    def test_backend_truth(self):
+        from unittest.mock import patch
+
+        from application_cli import execute
+
+        jobs = ((Job("sum", b"abc"),),)
+        with patch("warm_lab.run") as run:
+            with self.assertRaises(ValueError):
+                execute(jobs, "gpu", "0000:12:01.0", False)
+            run.assert_not_called()
+            for status, route in (("native", "native"), ("verified", "gpu")):
+                run.return_value = ([[294]], status)
+                self.assertEqual(
+                    execute(jobs, "gpu", "0000:12:01.0", True), ([[294]], route)
+                )
+                self.assertEqual(run.call_args.kwargs["limits"].duration, 4)
+        with patch("candidate.isolated", return_value=[[0]]):
+            self.assertEqual(execute(jobs, "pocl", None, True), ([[294]], "native"))
+
     def test_roundtrip(self):
         data = random.Random(10).randbytes(MAX)
         compressed = native(Job("compress", data))

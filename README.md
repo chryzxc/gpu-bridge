@@ -1,5 +1,21 @@
 # GPU Bridge
 
+## Quick start
+
+Use an approved isolated environment. The default route needs Python only. Check optional imports and the FFmpeg executable without opening a device:
+
+```sh
+./gpu-bridge doctor
+printf '%s\n' '{"op":"sum","data":"0102"}' '{"op":"auto","data":"616161","keys":["6161"]}' | ./gpu-bridge run
+./gpu-bridge compare before.png after.png
+```
+
+`run` reads through EOF and returns one JSON document. The example returns `results` of `[3,[2]]`. Binary results use `{"hex":"..."}`. `requested` is not proof of execution: check `route` and `fallback`. `elapsed_ns` includes stdin wait and verification, not interpreter startup or printing. Invalid batches fail as a unit. Supply up to 64 lines, 5 MiB encoded and 4 MiB of reserved binary output. Jobs normally take up to 1 MiB per buffer; zlib input gets 1 KiB extra framing space for round trips. Decoded data remains capped at 1 MiB.
+
+`compare` uses Pillow and the CPU. It counts differing RGBA pixels, including alpha, and returns `identical`, `different_pixels` and `pixels`. A difference is a valid result, not a command failure. Use equal-size, single-frame PNGs up to 9 million pixels, 8192 pixels per side and 40 MiB per file. Comparison is tiled; the decoder can still hold both images in memory.
+
+In an approved isolated CPU lab, add `--backend pocl --approved-lab` to `run` for verified CPU OpenCL. For **separately approved disposable GPU labs only**, follow [the lab checklist](docs/trial.md), including an external five-second process-group watchdog. Use `run --backend gpu --approved-lab --device PCI_ADDRESS` with the exact canonical slot. This is not the limited local check. One invocation uses one supervised session with a four-second internal budget and at most 1 MiB combined inputs, patterns and resized output. Both OpenCL paths accept only `sum`, `diff`, `resize` and `search` after inference. A rejected result can return the native answer; failed admission, telemetry loss or deadline expiry can instead stop the command. No service is installed and no hardware speedup is assumed.
+
 ### Submit work from an application
 
 In an approved isolated environment, send one JSON object per line to the native adapter. For example, this counts overlapping matches of `aa` in `aaa`:
