@@ -1,5 +1,28 @@
 # GPU Bridge
 
+### Scan application output
+
+In an isolated test environment, pipe a completed log into the CPU-only adapter:
+
+```sh
+printf 'warning: retry retry\n' | python3 logscan.py warning retry
+```
+
+The JSON counts follow argument order (`[1, 2]` here). Matches are case-sensitive,
+include overlaps and never span logs. Input is 1 byte to 1 MiB; supply 1–16 UTF-8
+literals of 1–32 bytes each. No log content is returned. Use only non-sensitive
+patterns on the command line. This counts literals, not test outcomes.
+
+Python callers can pass `logscan.scan((first, second), (b'warning', b'retry'))`
+with up to 16 nonempty byte strings totaling at most 1 MiB. Only a trusted
+[disposable lab supervisor](docs/trial.md) may supply `approved=True`, validated
+`limits` and optional `cancel` to use `lab_linux.run_batches`. Never derive these
+from application input. Keep the external watchdog and telemetry active. `native`
+and `retry` are CPU results; `verified` includes worker counters and CPU validation,
+not proof of speedup. The hosted test compares the same captured test-runner output
+on native CPU and CPU OpenCL, excluding generation, including worker startup.
+
+
 ## From any application (isolated lab only)
 
 Any language with a subprocess API can submit an overlapping UTF-8 search. No agent, daemon, network listener or application plugin is required. Use a private pipe and synthetic inputs:

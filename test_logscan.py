@@ -26,6 +26,16 @@ class LogScan(unittest.TestCase):
                     scan(sources, (b'x',), approved=True, limits=LIMITS)
             worker.assert_not_called()
 
+    def test_inclusive_limits(self):
+        from logscan import scan
+        sources = (b'x' * 65536,) * 16
+        self.assertEqual(scan(sources, (b'y',))['counts'], [0])
+        with patch('lab_linux.run_batches') as worker:
+            for keys in ((), (b'',), (b'z' * 33,), (b'a',) * 17):
+                with self.assertRaises(ValueError):
+                    scan(sources, keys, approved=True, limits=LIMITS)
+            worker.assert_not_called()
+
     def test_supervised_only(self):
         from logscan import scan
         with patch('lab_linux.run_batches', return_value=([[[1]], [[0]]], 'retry', {})) as worker:
