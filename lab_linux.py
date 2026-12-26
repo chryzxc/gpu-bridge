@@ -81,3 +81,22 @@ def run(data, keys, *, limits, approved=False, cancel=None, providers=DEFAULTS):
     factory = partial(_bind, vendor=binding.provider.vendor)
     return lab_trial(data, keys, factory=factory, limits=limits, approved=True,
                      read_sample=read_sample, cancel=cancel)
+
+
+def run_batches(batches, *, limits, approved=False, cancel=None, providers=DEFAULTS):
+    """Disposable lab only; not part of the single-call local smoke check."""
+    from search_session import oracle, prepare, run as session
+    end = prepare(batches, limits, approved, cancel)
+    _slot(limits.device)
+    try:
+        binding = resolve(limits.device, providers=providers)
+        initial = binding.sample()
+    except (OSError, ImportError, ValueError):
+        return oracle(batches, end, cancel), 'native', {}
+    first = [initial]
+
+    def sample():
+        return first.pop() if first else binding.sample()
+
+    return session(batches, factory=partial(_bind, vendor=binding.provider.vendor),
+                   limits=limits, sample=sample, approved=approved, cancel=cancel, deadline=end)

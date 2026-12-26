@@ -1,5 +1,27 @@
 # CPU worker protocol
 
+## Separate multi-batch lab API
+
+`lab_linux.run_batches(batches, limits=limits, approved=True)` is for a separately
+approved disposable lab with an external watchdog, not the local check or the CLI.
+Pass immutable tuples, for example `(((b'aaaa', (b'aa',)),), ((b'aaaa', (b'a',)),))`.
+The result is `(counts, status, counters)` with counts `[[[3]], [[4]]]` here.
+One child keeps a context, kernel and bounded source cache across all submitted
+batches, then exits before verification. Each job launches once per source block
+for all its patterns. `uploads` counts source blocks, not pattern buffers.
+There is no reuse between calls or background daemon.
+
+Submit 1–16 batches of 1–16 jobs, at most 1 MiB total nonempty source bytes
+including repeats, with 1–16 patterns of 1–32 bytes per job. Use the existing
+Linux trial dependencies and limits (32 KiB–16 MiB buffer budget, at most 65 C,
+0.5 s telemetry age and 5 s duration, at least 2 GiB reserve). Allow time for CPU
+verification within the deadline. Missing initial monitoring returns `native`;
+invalid worker results return `retry` with the entire CPU answer, not another
+device attempt. Only `verified` includes counters. Guard, cancellation and
+deadline exceptions abort the session. Never promote a CPU rehearsal to GPU evidence.
+
+## CLI protocol
+
 Use only synthetic, non-sensitive data in an approved disposable lab. Launch `./gpu-bridge worker` with private stdin and stdout pipes. The parent owns its lifetime. Write UTF-8 JSON, flush, and read one newline-terminated response before sending the next request. Close stdin and wait for exit. Set a parent deadline; the worker can wait indefinitely for input. There is no socket, automatic restart, boot integration, persistent job log or hardware access.
 
 | Request | Response |
