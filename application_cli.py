@@ -9,7 +9,7 @@ from importlib.util import find_spec
 from pathlib import Path
 from time import monotonic, perf_counter_ns
 
-from warm import MAX, OPS, Job, exact, native
+from warm import MAX, OPS, Job, exact, native, native_group
 from warm_io import parse_job
 
 
@@ -129,7 +129,7 @@ def execute(groups, backend, device, approved):
         limits = Limits(_slot(device), 65, 0.5, 8 << 20, 2 << 30, 4)
         rows, status = run(groups, limits=limits, approved=approved)
         return rows, "gpu" if status == "verified" else "native"
-    expected = [[native(j) for j in group] for group in groups]
+    expected = [native_group(group) for group in groups]
     if backend == "pocl":
         from candidate import isolated
 

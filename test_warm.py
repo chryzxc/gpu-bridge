@@ -1,5 +1,5 @@
-import time
 import unittest
+from threading import Event
 import zlib
 
 from warm import Job, Policy, Router, discover, native, qualify
@@ -18,6 +18,27 @@ class Tests(unittest.TestCase):
         self.assertEqual(discover("frame", a, dims=(2, 2, 1, 1)).op, "resize")
         with self.assertRaises(ValueError):
             discover("unknown", a)
+
+    def test_diff_sparse_boundaries_and_partial_tail(self):
+        a = bytes(4096 * 3 + 4)
+        b = bytearray(a)
+        b[4095] = 1
+        b[4096:4100] = b"ABCD"
+        b[-1] = 1
+        self.assertEqual(native(Job("diff", a, bytes(b))), 3)
+
+    def test_resize_matches_scalar_mixed_scaling_and_repeated_rows(self):
+        data = bytes(range(60))
+        for x, y in ((5, 8), (2, 7), (7, 2), (1, 1), (5, 1), (7, 3)):
+            with self.subTest(x=x, y=y):
+                expected = bytearray()
+                for row in range(y):
+                    for col in range(x):
+                        pixel = row * 3 // y * 5 + col * 5 // x
+                        expected.extend(data[4 * pixel : 4 * pixel + 4])
+                result = native(Job("resize", data, dims=(5, 3, x, y)))
+                self.assertIs(type(result), bytes)
+                self.assertEqual(result, bytes(expected))
 
     def test_limits(self):
         for args in [
@@ -67,6 +88,12 @@ class Tests(unittest.TestCase):
 
     def test_reuse(self):
         events = []
+        ready, released = Event(), Event()
+
+        class QueuedRouter(Router):
+            def _serve(self):
+                ready.wait(2)
+                super()._serve()
 
         class Engine:
             def __init__(self):
@@ -78,10 +105,13 @@ class Tests(unittest.TestCase):
 
             def close(self):
                 events.append("close")
+                released.set()
 
-        with Router(Engine, calibrate=True, idle=0.08) as r:
-            first = [r.submit(Job("sum", b"\1"), source=s) for s in ("one", "two")]
-            self.assertEqual([f.result(2) for f in first], [1, 1])
+        with QueuedRouter(Engine, calibrate=True, idle=0.25, batch_wait_ms=0) as r:
+            # Distinct jobs exercise one grouped dispatch, not reference reuse.
+            first = [r.submit(Job("sum", bytes([v])), source=str(v)) for v in (1, 2)]
+            ready.set()
+            self.assertEqual([f.result(2) for f in first], [1, 2])
             self.assertEqual(r.submit(Job("sum", b"\1\1")).result(2), 2)
-            time.sleep(0.2)
+            self.assertTrue(released.wait(2))
             self.assertEqual(events, ["open", 2, 1, "close"])

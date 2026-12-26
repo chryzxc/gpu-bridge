@@ -25,7 +25,7 @@ def request(session, line):
 class Receipts(unittest.TestCase):
     def test_cli(self):
         with subprocess.Popen(
-            [sys.executable, "gpu-bridge", "session", "--seconds", "10"],
+            [sys.executable, "gpu-bridge", "session", "--seconds", "10", "--batch-wait-ms", "1"],
             stdout=subprocess.PIPE,
             text=True,
         ) as proc:
@@ -39,6 +39,7 @@ class Receipts(unittest.TestCase):
                 ))
 
             try:
+                self.assertEqual(send("status")["batch_wait_ms"], 1)
                 self.assertEqual(send("logs", "aa", data=b"aaa"), {"result": [2]})
                 reply = send("logs", "aa", "--receipt", data=b"aaa")
                 self.assertEqual(reply["result"], [2])

@@ -26,6 +26,7 @@ class Session:
         device=None,
         target=child,
         timeout=8,
+        batch_wait_ms=0,
     ):
         if (
             backend not in ("native", "pocl", "gpu")
@@ -49,6 +50,7 @@ class Session:
             fits=budget.fits if budget is not None else None,
             calibrate=True,
             idle=0.05,
+            batch_wait_ms=batch_wait_ms,
             retain=True,
             cancelled=self.stop,
             fault=self.worker.fault,
@@ -91,6 +93,7 @@ class Session:
             "operations": dict(Counter(row["op"] for row in rows)),
             "p95_total_ns": totals[(95 * len(totals) - 1) // 100] if totals else None,
             "queued": self.router.q.qsize(),
+            "batch_wait_ms": self.router.batch_wait_ms,
             "verified": sum(x["route"] == "verified" for x in rows),
             "fallbacks": sum("fallback" in x for x in rows),
             "failed": self.router.failed or w.fault.is_set(),
@@ -225,6 +228,10 @@ def register(commands):
     s = commands.add_parser("session", allow_abbrev=False)
     s.add_argument("--backend", choices=["native", "pocl", "gpu"], default="native")
     s.add_argument("--seconds", type=int, default=30)
+    s.add_argument(
+        "--batch-wait-ms", type=int, choices=range(5), default=0,
+        help="wait up to 0-4 ms for device peers; default: drain ready jobs only",
+    )
     s.add_argument("--device")
     s.add_argument("--approved-lab", action="store_true")
     c = commands.add_parser("send", allow_abbrev=False)
@@ -243,6 +250,7 @@ def dispatch(args, parser):
                 args.backend,
                 approved=args.approved_lab,
                 seconds=args.seconds,
+                batch_wait_ms=args.batch_wait_ms,
                 device=args.device,
             ) as session:
                 serve(session)

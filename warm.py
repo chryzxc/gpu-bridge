@@ -8,6 +8,8 @@ from queue import Empty, Queue
 from threading import Lock, Thread
 from time import monotonic, perf_counter_ns
 
+from rgba import _count
+
 MAX = 1 << 20
 OPS = ("diff", "resize", "sum", "search")
 
@@ -93,20 +95,28 @@ def native(j):
             raise ValueError("invalid stream")
         return out
     if j.op == "diff":
-        if a == j.other:
-            return 0
-        return sum(
-            x != y
-            for x, y in zip(memoryview(a).cast("I"), memoryview(j.other).cast("I"))
-        )
+        # The job already guarantees equal, packed RGBA buffers.
+        return _count(a, j.other)
     if j.op == "resize":
         w, h, x, y = j.dims
         if (w, h) == (x, y):
             return a
-        out = bytearray(4 * x * y)
-        for i in range(x * y):
-            p = 4 * ((i // x * h // y) * w + (i % x) * w // x)
-            out[4 * i : 4 * i + 4] = a[p : p + 4]
+        stride = 4 * x
+        out = bytearray(stride * y)
+        previous = None
+        for row in range(y):
+            src = (row * h // y) * w * 4
+            dst = row * stride
+            if src == previous:
+                out[dst : dst + stride] = out[dst - stride : dst]
+            elif w == x:
+                out[dst : dst + stride] = a[src : src + stride]
+            else:
+                for col in range(x):
+                    p = src + (col * w // x) * 4
+                    q = dst + col * 4
+                    out[q : q + 4] = a[p : p + 4]
+            previous = src
         return bytes(out)
     # Short patterns without a proper prefix that is also a suffix
     # cannot overlap. Count them in C; scan each other distinct key once.
@@ -124,6 +134,55 @@ def native(j):
 
         counts.update(zip(overlapping, search(a, tuple(overlapping)), strict=True))
     return [counts[key] for key in j.keys]
+
+
+class NativeGroup:
+    """CPU answers for at most four jobs. Never populated from a candidate."""
+
+    def __init__(self):
+        self._remaining = 4
+        self._values = []
+        self._searches = []
+
+    def compute(self, job):
+        if not self._remaining:
+            raise ValueError("group size")
+        self._remaining -= 1
+        if job.op == "search":
+            return self._search(job)
+        # Non-search results are immutable. Compare full jobs, including
+        # dimensions and the second frame, without hashing large buffers.
+        for previous, value in self._values:
+            if previous == job:
+                return value, True
+        value = native(job)
+        self._values.append((job, value))
+        return value, False
+
+    def _search(self, job):
+        for data, counts in self._searches:
+            if data == job.data:
+                break
+        else:
+            counts = {}
+            self._searches.append((job.data, counts))
+        missing = tuple(key for key in job.keys if key not in counts)
+        reused = len(missing) != len(job.keys)
+        if missing:
+            # Preserve repeated output positions but submit each newly
+            # required key only once for a partially reused search.
+            if reused:
+                missing = tuple(dict.fromkeys(missing))
+            query = Job("search", job.data, keys=missing) if reused else job
+            hits = native(query)
+            counts.update(dict(zip(missing, hits, strict=True)))
+        # A client can mutate its list as soon as its future completes.
+        return [counts[key] for key in job.keys], reused
+
+
+def native_group(jobs):
+    refs = NativeGroup()
+    return [refs.compute(j)[0] for j in jobs]
 
 
 def qualify(pairs):
@@ -176,6 +235,7 @@ class Router:
         *,
         calibrate=False,
         idle=0.25,
+        batch_wait_ms=4,
         retain=False,
         cancelled=None,
         fault=None,
@@ -185,6 +245,9 @@ class Router:
         self.fits, self.fault = fits, fault
         self.cancelled, self.end = cancelled, end
         self.retain = retain
+        if type(batch_wait_ms) is not int or not 0 <= batch_wait_ms <= 4:
+            raise ValueError("batch wait")
+        self.batch_wait_ms = batch_wait_ms
         if not 0.01 <= idle <= 1:
             raise ValueError("idle")
         self.factory, self.calibrate, self.idle = factory, calibrate, idle
@@ -236,9 +299,12 @@ class Router:
                     if not self.retain:
                         self._release()
                     continue
-                # Only wait for peers when the first job can use the device.
-                reason = self._reason(group[0][0])
-                wait = 0.004 if reason in ("qualified", "calibration") else 0.0
+                # Zero wait drains ready peers without a speculative admission.
+                wait = 0.0
+                if self.batch_wait_ms and self._reason(group[0][0]) in (
+                    "qualified", "calibration"
+                ):
+                    wait = self.batch_wait_ms / 1000
                 end = min(self.end, monotonic() + wait)
                 while len(group) < 4:
                     try:
@@ -254,6 +320,9 @@ class Router:
                     for _, f, _, _ in group:
                         if not f.done():
                             f.set_exception(exc)
+                finally:
+                    # Do not pin the last batch while idle in the next get().
+                    group.clear()
         finally:
             self._release()
 
@@ -299,6 +368,7 @@ class Router:
         return "not-faster"
 
     def _process(self, group):
+        refs = NativeGroup()
         pending = []
         selected_bytes = 0
         for j, f, source, stamp in group:
@@ -309,7 +379,7 @@ class Router:
                 continue
             start = perf_counter_ns()
             try:
-                result = native(j)
+                result, reused = refs.compute(j)
             except Exception as e:  # noqa: BLE001 - propagate through future
                 f.set_exception(e)
                 continue
@@ -318,7 +388,12 @@ class Router:
             record["queue_ns"] = start - stamp
             # Only this thread dispatches. Skip an oversized peer, but let
             # smaller jobs in this same batch use the remaining allowance.
-            reason = self._reason(j, selected_bytes, result)
+            if reused:
+                # Even partial reuse changes the native baseline. No candidate
+                # work, allowance debit or timing observation for this peer.
+                reason = "stopped" if self._stopped() else "reused"
+            else:
+                reason = self._reason(j, selected_bytes, result)
             record["reason"] = reason
             if reason in ("qualified", "calibration"):
                 pending.append((j, f, result, record, stamp))

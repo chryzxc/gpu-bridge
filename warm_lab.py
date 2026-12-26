@@ -5,7 +5,7 @@ from time import monotonic
 
 from candidate import checkpoint, isolated, number
 from lab_guard import Guard, Limits
-from warm import MAX, OPS, Job, exact, native
+from warm import MAX, OPS, Job, NativeGroup, exact
 from warm_cl import Engine
 
 
@@ -50,6 +50,7 @@ def run(groups, *, limits, approved=False, cancel=None, factory=None, sample=Non
         if type(group) is not tuple or not 1 <= len(group) <= 4:
             raise ValueError("group size")
         row = []
+        refs = NativeGroup()
         for job in group:
             if type(job) is not Job or job.op not in OPS:
                 raise ValueError("operation")
@@ -57,7 +58,7 @@ def run(groups, *, limits, approved=False, cancel=None, factory=None, sample=Non
             if size > MAX:
                 raise ValueError("session size")
             checkpoint(end, cancel)
-            row.append(native(job))
+            row.append(refs.compute(job)[0])
         expected.append(row)
     checkpoint(end, cancel)
     if factory is None and sample is None:

@@ -336,6 +336,22 @@ class Shared(unittest.TestCase):
             self.assertEqual(s.status()["last"]["reason"], "not-faster")
             self.assertFalse(s.status()["failed"])
 
+    def test_default_session_drains_ready_jobs_without_a_batch_delay(self):
+        from unittest.mock import patch
+
+        with Session() as s:
+            self.assertEqual(s.router.batch_wait_ms, 0)
+        with Session(batch_wait_ms=4) as s:
+            self.assertEqual(s.router.batch_wait_ms, 4)
+        for value in (-1, True, 0.5, 5):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                with Session(batch_wait_ms=value):
+                    pass
+        # Zero wait must skip the speculative eligibility check as well.
+        with Session() as s, patch.object(s.router, "_reason", wraps=s.router._reason) as reason:
+            self.assertEqual(s.submit(Job("sum", b"a")).result(2), 97)
+            self.assertEqual(reason.call_count, 1)
+
     def test_denied(self):
         for args in [
             {"backend": "gpu"},
