@@ -202,7 +202,9 @@ class Router:
                     if not self.retain:
                         self._release()
                     continue
-                end = monotonic() + 0.004
+                # Only wait for peers when the first job can use the device.
+                wait = 0.004 if self._eligible(group[0][0]) else 0.0
+                end = min(self.end, monotonic() + wait)
                 while len(group) < 4:
                     try:
                         group.append(self.q.get(timeout=max(0, end - monotonic())))
@@ -220,6 +222,15 @@ class Router:
         finally:
             self._release()
 
+    def _eligible(self, j):
+        return (
+            self.factory is not None
+            and not self.failed
+            and not (self.cancelled and self.cancelled.is_set())
+            and j.op in OPS
+            and (self.policy.use(j) or self.calibrate and self.policy.explore(j))
+        )
+
     def _process(self, group):
         pending = []
         for j, f, source, stamp in group:
@@ -236,16 +247,15 @@ class Router:
                 continue
             cpu = perf_counter_ns() - start
             record = {"op": j.op, "bytes": len(j.data), "cpu_ns": cpu, "route": "cpu"}
-            if (
-                self.factory
-                and not self.failed
-                and j.op in OPS
-                and (self.policy.use(j) or self.calibrate and self.policy.explore(j))
-            ):
+            record["queue_ns"] = start - stamp
+            if self._eligible(j):
+                record["reason"] = "qualified" if self.policy.use(j) else "calibration"
                 pending.append((j, f, result, record, stamp))
             else:
                 record["reason"] = (
-                    "fault"
+                    "stopped"
+                    if self.cancelled and self.cancelled.is_set()
+                    else "fault"
                     if self.failed
                     else "native-only"
                     if not self.factory or j.op not in OPS
@@ -272,13 +282,21 @@ class Router:
             self.failed = True
             self._release()
             for j, f, result, rec, stamp in pending:
-                rec.update(fallback=type(exc).__name__)
+                rec.update(reason="fallback", fallback=type(exc).__name__)
                 self._finish(f, result, rec, stamp)
             return
+        # A single dispatch is one observation, not four independent wins.
+        # Compare the whole dispatch against the fastest reference per bucket.
+        if not (cold and self.retain):
+            samples: dict[tuple, tuple[Job, int]] = {}
+            for job, _, _, record, _ in pending:
+                key = self.policy.key(job)
+                cpu_ns = record["cpu_ns"]
+                if isinstance(cpu_ns, int) and (key not in samples or cpu_ns < samples[key][1]):
+                    samples[key] = (job, cpu_ns)
+            for job, cpu_ns in samples.values():
+                self.policy.record(job, cpu_ns, elapsed)
         for (j, f, _, rec, stamp), value in zip(pending, actual):
-            # Charge whole batch latency to each request, not an optimistic fraction.
-            if not (cold and self.retain):
-                self.policy.record(j, rec["cpu_ns"], elapsed)
             rec.update(
                 route="verified", batch=len(actual), cold=cold, device_ns=elapsed
             )

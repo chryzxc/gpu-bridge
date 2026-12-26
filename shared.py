@@ -4,6 +4,7 @@ import json
 import os
 import socket
 import sys
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from tempfile import TemporaryDirectory
 from threading import BoundedSemaphore, Event
@@ -77,11 +78,15 @@ class Session:
 
     def status(self):
         rows = self.router.history.copy()
-        last = rows[-1] if rows else None
+        last = rows[-1].copy() if rows else None
+        totals = sorted(row["total_ns"] for row in rows)
         w = self.worker
         return {
             "backend": w.backend,
             "completed": len(rows),
+            "reasons": dict(Counter(row["reason"] for row in rows)),
+            "operations": dict(Counter(row["op"] for row in rows)),
+            "p95_total_ns": totals[(95 * len(totals) - 1) // 100] if totals else None,
             "queued": self.router.q.qsize(),
             "verified": sum(x["route"] == "verified" for x in rows),
             "fallbacks": sum("fallback" in x for x in rows),

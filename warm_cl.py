@@ -30,14 +30,36 @@ class Engine:
         self.device = device
         self.kernels = None
         self.search = None
+        self.reference = None
+        self.reference_data = None
         self.closed = False
+
+    def _discard_reference(self):
+        old = self.reference
+        self.reference = self.reference_data = None
+        if old is not None:
+            old.release()
+
+    def _reference(self, data):
+        # Single-owner queue, blocking readback. Evict before allocating so
+        # even a miss never retains two reference buffers on the device.
+        if self.reference_data != data:
+            self._discard_reference()
+            self.reference = self.device.upload(data)
+            self.reference_data = data
+        return self.reference
 
     def close(self):
         if not self.closed:
             self.closed = True
-            if self.search is not None:
-                self.search.clear()
-            self.device.queue.finish()
+            try:
+                if self.search is not None:
+                    self.search.clear()
+            finally:
+                try:
+                    self._discard_reference()
+                finally:
+                    self.device.queue.finish()
 
     def run(self, jobs):
         if (
@@ -90,8 +112,11 @@ class Engine:
         image = j.op == "resize"
         buf = np.empty(j.dims[2] * j.dims[3] if image else 256, dtype=np.uint32)
         with ExitStack() as stack:
-            a = d.upload(j.data)
-            stack.callback(a.release)
+            if j.op == "diff":
+                a = self._reference(j.data)
+            else:
+                a = d.upload(j.data)
+                stack.callback(a.release)
             out = d.cl.Buffer(d.ctx, d.cl.mem_flags.WRITE_ONLY, buf.nbytes)
             stack.callback(out.release)
             if image:
