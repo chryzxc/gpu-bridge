@@ -66,6 +66,177 @@ class Shared(unittest.TestCase):
             self.assertIn(b"error", right.recv(128))
         self.assertTrue(future.cancelled())
 
+    def test_cancel_does_not_wait_on_dispatch_gate(self):
+        from threading import Thread
+        from time import monotonic
+
+        from shared_worker import Worker
+
+        worker = Worker("pocl", None, monotonic() + 2, early_exit, 1)
+        cancel = Thread(target=worker.cancel, daemon=True)
+        with worker.gate:
+            cancel.start()
+            cancel.join(1)
+            self.assertFalse(cancel.is_alive())
+            self.assertTrue(worker.cancelled.is_set())
+
+    def test_recheck_after_waiting_for_gpu_allowance(self):
+        from contextlib import contextmanager
+        from threading import Event
+        from unittest.mock import Mock, patch
+
+        from shared_worker import Worker
+
+        @contextmanager
+        def observed_lock(lock, waiting):
+            waiting.set()
+            with lock:
+                yield
+
+        for reason in ("cancel", "stale", "deadline", "expired"):
+            with (
+                self.subTest(reason=reason),
+                patch("shared_worker.monotonic", return_value=1) as now,
+            ):
+                worker = Worker("gpu", None, 4, early_exit, 1)
+                worker.pipe = Mock()
+                worker.sample_at = 1
+                budget = worker.budget
+                assert budget is not None
+                before = budget.remaining()
+                lock, waiting = budget._lock, Event()
+                with (
+                    ThreadPoolExecutor(2) as pool,
+                    patch.object(budget, "_lock", observed_lock(lock, waiting)),
+                    lock,  # A status reader holds the allowance until we exit.
+                ):
+                    run = pool.submit(worker.run, [Job("sum", b"a")])
+                    self.assertTrue(waiting.wait(1))
+                    if reason == "cancel":
+                        pool.submit(worker.cancel).result(1)
+                    elif reason == "stale":
+                        now.return_value = 1.75
+                    else:
+                        now.return_value = (
+                            worker.deadline if reason == "deadline" else worker.end
+                        )
+                        worker.sample_at = now.return_value
+                self.assertIsInstance(run.exception(), TimeoutError)
+                worker.pipe.send.assert_not_called()
+                self.assertEqual(budget.remaining(), before)
+                self.assertEqual(worker.fault.is_set(), reason in ("stale", "deadline"))
+
+    def test_cancel_during_blocked_gpu_send_keeps_charge(self):
+        from threading import Event
+        from unittest.mock import Mock, patch
+
+        from shared_worker import Worker
+
+        sending, release = Event(), Event()
+
+        def blocked_send(jobs):
+            sending.set()
+            release.wait()
+            raise BrokenPipeError()
+
+        worker = Worker("gpu", None, 4, early_exit, 1)
+        worker.pipe = Mock()
+        worker.pipe.send.side_effect = blocked_send
+        worker.sample_at = 1
+        budget = worker.budget
+        assert budget is not None
+        before = budget.remaining()
+        with (
+            patch("shared_worker.monotonic", return_value=1),
+            ThreadPoolExecutor(2) as pool,
+        ):
+            run = pool.submit(worker.run, [Job("sum", b"a")])
+            try:
+                self.assertTrue(sending.wait(1))
+                pool.submit(worker.cancel).result(1)
+                self.assertTrue(worker.cancelled.is_set())
+                charged = pool.submit(budget.remaining).result(1)
+            finally:
+                release.set()
+            with self.assertRaises(BrokenPipeError):
+                run.result()
+        self.assertEqual(charged["bytes_left"], before["bytes_left"] - 1)
+        self.assertEqual(charged["groups_left"], before["groups_left"] - 1)
+        self.assertEqual(budget.remaining(), charged)
+
+    def test_stale_at_send_blocks_before_budget_charge(self):
+        from time import monotonic
+        from unittest.mock import Mock
+
+        from shared_worker import Worker
+
+        worker = Worker("gpu", None, monotonic() + 2, early_exit, 1)
+        worker.pipe = Mock()
+        worker.sample_at = monotonic() - 1
+        before = worker.budget.remaining()
+        with self.assertRaises(TimeoutError):
+            worker.run([Job("sum", b"a")])
+        worker.pipe.send.assert_not_called()
+        self.assertEqual(worker.budget.remaining(), before)
+        self.assertTrue(worker.fault.is_set())
+
+    def test_failed_send_still_charges_group(self):
+        from time import monotonic
+        from unittest.mock import Mock
+
+        from shared_worker import Worker
+
+        worker = Worker("gpu", None, monotonic() + 2, early_exit, 1)
+        worker.pipe = Mock()
+        worker.pipe.send.side_effect = BrokenPipeError
+        worker.sample_at = monotonic()
+        before = worker.budget.remaining()
+        with self.assertRaises(BrokenPipeError):
+            worker.run([Job("sum", b"a")])
+        after = worker.budget.remaining()
+        self.assertEqual(after["bytes_left"], before["bytes_left"] - 1)
+        self.assertEqual(after["groups_left"], before["groups_left"] - 1)
+
+    def test_newly_stale_sample_invalidates_reply(self):
+        from time import monotonic
+        from unittest.mock import Mock
+
+        from shared_worker import Worker
+
+        end = monotonic() + 2
+        worker = Worker("gpu", None, end, early_exit, 1)
+        worker.pipe = Mock()
+        worker.pipe.poll.return_value = True
+        worker.sample_at = monotonic()
+
+        def reply():
+            worker.sample_at = monotonic() - 1
+            return [97], 0, 0
+
+        worker.pipe.recv.side_effect = reply
+        with self.assertRaises(TimeoutError):
+            worker.run([Job("sum", b"a")])
+        self.assertTrue(worker.fault.is_set())
+
+    def test_cancel_during_receive_discards_reply(self):
+        from time import monotonic
+        from unittest.mock import Mock
+
+        from shared_worker import Worker
+
+        deadline = monotonic() + 2
+        worker = Worker("pocl", None, deadline, early_exit, 1)
+        worker.pipe = Mock()
+        worker.pipe.poll.return_value = True
+
+        def receive():
+            worker.cancel()
+            return "ready"
+
+        worker.pipe.recv.side_effect = receive
+        with self.assertRaises(TimeoutError):
+            worker._receive(deadline)
+
     def test_clients(self):
         with subprocess.Popen(
             [sys.executable, "gpu-bridge", "session", "--seconds", "10"],

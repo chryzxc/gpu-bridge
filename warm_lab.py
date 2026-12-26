@@ -53,9 +53,7 @@ def run(groups, *, limits, approved=False, cancel=None, factory=None, sample=Non
         for job in group:
             if type(job) is not Job or job.op not in OPS:
                 raise ValueError("operation")
-            size += len(job.data) + len(job.other) + sum(map(len, job.keys))
-            if job.op == "resize":
-                size += 4 * job.dims[2] * job.dims[3]
+            size += job.device_bytes
             if size > MAX:
                 raise ValueError("session size")
             checkpoint(end, cancel)

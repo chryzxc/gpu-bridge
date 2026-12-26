@@ -1,7 +1,7 @@
 """One supervised child per bounded lab session. No client-supplied device selection."""
 
 import multiprocessing as mp
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from threading import Event, Lock, Thread
 from time import monotonic
 
@@ -42,6 +42,38 @@ def child(pipe, backend, slot):
             engine.close()
 
 
+class GPUAllowance:
+    """One dispatch writer; snapshots are also read by status clients."""
+
+    def __init__(self):
+        self._bytes = MAX
+        self._groups = 16
+        self._lock = Lock()
+
+    def remaining(self):
+        with self._lock:
+            return {"bytes_left": self._bytes, "groups_left": self._groups}
+
+    def _fits(self, size):
+        return self._groups > 0 and 0 < size <= self._bytes
+
+    def fits(self, size):
+        with self._lock:
+            return self._fits(size)
+
+    def charge(self, jobs, *, commit=nullcontext):
+        # Recheck the actual group before IPC. Never refund an attempted send.
+        size = sum(j.device_bytes for j in jobs)
+        with self._lock:
+            if not self._fits(size):
+                raise ValueError("session budget")
+            # The debit commits dispatch. Only enter the worker's state lock
+            # after waiting for any status reader, and release both before IPC.
+            with commit():
+                self._bytes -= size
+                self._groups -= 1
+
+
 class Worker:
     def __init__(self, backend, slot, end, target, timeout):
         self.backend, self.slot, self.end = backend, slot, end
@@ -51,16 +83,19 @@ class Worker:
         self.stopped = Event()
         self.cancelled = Event()
         self.gate = Lock()
+        self._state = Lock()
         self.fault = Event()
-        self.starts = self.uploads = self.launches = self.used = self.calls = 0
-        self.busy = self.temp = None
+        self.starts = self.uploads = self.launches = 0
+        self.budget = GPUAllowance() if backend == "gpu" else None
+        self.busy = self.temp = self.sample_at = None
 
     def _monitor(self, guard, binding):
         try:
             while not self.stopped.wait(0.04):
                 sample = binding.sample()
                 guard.check(sample, monotonic())
-                self.temp, self.sample_at = sample.temp, sample.at
+                with self._state:
+                    self.temp, self.sample_at = sample.temp, sample.at
                 try:
                     busy = _counter(PCI / self.slot / "gpu_busy_percent")
                     self.busy = busy if 0 <= busy <= 100 else None
@@ -71,51 +106,85 @@ class Worker:
         except Exception:  # noqa: BLE001 - fail closed on telemetry loss
             self.abort()
 
-    def cancel(self):
-        self.cancelled.set()
-        with self.gate:
-            if (
-                self.process is not None
-                and self.process.pid is not None
-                and self.process.is_alive()
-            ):
-                self.process.kill()
+    def _kill(self):
+        proc = self.process
+        if proc is not None and proc.pid is not None and proc.is_alive():
+            try:
+                proc.kill()
+            except ProcessLookupError:
+                pass  # The monitor and cancellation can race a natural exit.
 
-    def check(self):
-        if self.cancelled.is_set() or monotonic() >= self.end or self.fault.is_set():
-            raise TimeoutError()
+    def _mark_cancelled(self):
+        with self._state:
+            self.cancelled.set()
+
+    def cancel(self):
+        self._mark_cancelled()
+        # Dispatch takes gate -> allowance -> state. Drop state before trying
+        # gate; the watchdog can kill the child even if send is blocked.
+        if self.gate.acquire(blocking=False):
+            try:
+                self._kill()
+            finally:
+                self.gate.release()
+
+    def _stale(self):
+        at = self.sample_at
+        return self.backend == "gpu" and (at is None or not 0 <= monotonic() - at <= 0.5)
+
+    @contextmanager
+    def _checked(self, *, before_sample=False):
+        with self._state:
+            if (
+                self.cancelled.is_set()
+                or self.stopped.is_set()
+                or monotonic() >= self.end
+                or self.fault.is_set()
+            ):
+                raise TimeoutError()
+            # Do not rely on the watchdog thread being scheduled between calls.
+            if monotonic() < self.deadline and (before_sample or not self._stale()):
+                yield
+                return
+            self.fault.set()
+        self._kill()
+        raise TimeoutError("worker deadline or stale telemetry")
+
+    def check(self, *, before_sample=False):
+        with self._checked(before_sample=before_sample):
+            pass
 
     def abort(self):
-        self.fault.set()
-        if self.process.is_alive():
-            self.process.kill()
+        with self._state:
+            self.fault.set()
+        self._kill()
 
     def _deadline(self):
         # Remain independent of device reads and potentially blocked pipe I/O.
         while not self.stopped.wait(0.01):
             now = monotonic()
-            if now >= self.end:
-                self.cancelled.set()
-                if self.process.is_alive():
-                    self.process.kill()
+            # A blocked pipe send can still hold gate when cancel() is called.
+            if self.cancelled.is_set() or now >= self.end:
+                self._mark_cancelled()
+                self._kill()
                 return
-            if now >= self.deadline or (
-                self.backend == "gpu" and now - self.sample_at > 0.5
-            ):
+            if now >= self.deadline or self._stale():
                 self.abort()
                 return
 
     def _receive(self, deadline):
-        while not self.fault.is_set() and monotonic() < deadline:
+        while monotonic() < deadline:
+            self.check()
             if self.pipe.poll(0.02):
                 reply = self.pipe.recv()
-                if not self.fault.is_set() and monotonic() < deadline:
+                self.check()
+                if monotonic() < deadline:
                     return reply
                 break
         raise TimeoutError("session deadline or telemetry fault")
 
     def start(self):
-        self.check()
+        self.check(before_sample=True)
         ctx = mp.get_context("spawn")
         slot = None
         if self.backend == "gpu":
@@ -137,20 +206,24 @@ class Worker:
             target=self.target, args=(other, self.backend, slot), daemon=True
         )
         deadline = min(self.end, monotonic() + self.timeout)
+        self.deadline = deadline
         try:
             with self.gate:
                 self.check()
                 self.process.start()
                 other.close()
                 self.starts += 1
+            self.check()
             self.timer = Thread(target=self._deadline, daemon=True)
             self.timer.start()
             if self.watch:
                 self.watch.start()
             if self._receive(deadline) != "ready":
                 raise RuntimeError("worker startup")
+            self.deadline = self.end
         except Exception:
-            self.fault.set()
+            if not self.cancelled.is_set():
+                self.fault.set()
             self.close()
             raise
         finally:
@@ -159,20 +232,12 @@ class Worker:
     def run(self, jobs):
         if self.fault.is_set() or self.stopped.is_set() or monotonic() >= self.end:
             raise TimeoutError()
-        self.used += sum(
-            len(j.data)
-            + len(j.other)
-            + sum(map(len, j.keys))
-            + (4 * j.dims[2] * j.dims[3] if j.dims else 0)
-            for j in jobs
-        )
-        self.calls += 1
-        if self.backend == "gpu" and (self.used > MAX or self.calls > 16):
-            raise ValueError("session budget")
         deadline = min(self.end, monotonic() + self.timeout)
         self.deadline = deadline
         with self.gate:
             self.check()
+            if self.budget is not None:
+                self.budget.charge(jobs, commit=self._checked)
             self.pipe.send(jobs)
         rows, self.uploads, self.launches = self._receive(deadline)
         self.deadline = self.end
@@ -194,9 +259,10 @@ class Worker:
                     pass
                 proc.join(0.1)
             if proc.is_alive():
-                proc.kill()
+                self._kill()
                 proc.join(0.2)
-        self.stopped.set()
+        with self._state:
+            self.stopped.set()
         self.pipe.close()
         if self.timer and self.timer.ident:
             self.timer.join(0.1)

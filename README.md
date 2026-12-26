@@ -1,8 +1,19 @@
 # GPU Bridge
 
+GPU Bridge lets Linux applications submit byte searches, byte sums, RGBA comparisons and nearest-neighbor resizes. It uses the CPU by default. It does not intercept other programs, redirect arbitrary builds or turn video memory into system RAM.
+
+**Experimental.** OpenCL is opt-in and restricted to approved isolated labs. The shared session checks candidate results against the CPU. A match shows correctness for that request, not a speedup. No physical device is qualified for production.
+
+| What you need | Interface |
+| --- | --- |
+| Run a bounded batch from any language | [Quick start](#quick-start) · `gpu-bridge run` |
+| Share a worker and see why each job took its route | [Shared sessions](docs/shared.md) · `session` and `send --receipt` |
+| Count overlapping matches in a stream | [Application adapter](#submit-work-from-an-application) |
+| Understand the safety limits | [Trial controls](docs/trial.md) · [Measurement plan](docs/plan.md) |
+
 ## Shared sessions
 
-Use a [bounded foreground session](docs/shared.md) to submit work from multiple trusted processes, reuse search buffers and inspect routing and fallback statistics. No background installation or automatic interception.
+Use a [bounded foreground session](docs/shared.md) to submit work from multiple trusted processes and reuse search buffers. Add `--receipt` to a `send` job to see its own route, reason, server timings and client round-trip time rather than another client's latest completion. `send ... status` reports aggregate statistics and remaining GPU allowance. No background installation or automatic interception.
 
 ## Quick start
 
@@ -92,19 +103,13 @@ The supervisor supplies `approved=True`, `limits` (lab_guard.Limits), a nonempty
 
 Passing cases use the guarded Linux batch search with bounded device block reuse inside one job and CPU verification. No cross-request VRAM retention. Missing evidence selects CPU. Recoverable trial failures use the native result within budget; cancellation or deadline exhaustion does not return partial results. `saved_ms` is the historical median of CPU session medians minus this verified call's elapsed time, not a simultaneous measurement. It can be negative and is null without verified offload. No qualifying hardware profiles ship with the project.
 
-GPU Bridge is an experimental Python project for deciding when a Linux application should move work or reusable data to a GPU. It starts with a practical question: **does the application finish sooner or use less system memory after paying for data transfers?**
-
-**Status: experimental.** The application and CLI use the CPU by default. A separate supervised Linux adapter has run a synthetic search on a physical GPU and matched the native result. That checks correctness, not speed, device compatibility or production readiness.
-
-[Run a CPU search](#command-line) · [View trial results](#offload-monitor) · [Review safety limits](docs/trial.md)
-
 ## How it works
 
 An application submits a specific operation, such as counting matches in a block of text. **GPU Bridge does not redirect other Linux processes or turn video memory into system RAM.**
 
 **Today:** `Bridge.search()` runs on the CPU. Even in `auto` mode, the only alternative to native search is an explicitly enabled CPU lab experiment. It uses PoCL to run OpenCL on the CPU, not on a physical GPU.
 
-**Planned GPU routing:** The diagram shows how a qualified GPU could handle a request. Detecting a GPU alone would never enable this path.
+**Production design, not the lab policy:** The diagram shows a possible path after qualification. In contrast, an explicitly approved `session` can collect calibration observations before a route qualifies. The session computes the CPU reference first and does not retry a failed device. Detection alone never enables offload.
 
 ```mermaid
 flowchart TD
@@ -208,6 +213,8 @@ Discovery is not approval. Native execution remains the default. No physical dev
 
 | Capability | Status |
 | --- | --- |
+| Share work between trusted processes | [Bounded foreground broker](docs/shared.md) with per-job receipts and native fallback |
+| Count matches, sum bytes, compare or resize packed RGBA | Native and opt-in, CPU-verified OpenCL paths in `run` and `session` |
 | Read video memory usage | Implemented in `probe.py` |
 | Compare a synthetic OpenCL operation with a CPU result | Experimental code; execution gated |
 | Count changed pixels in RGBA8 batches | CPU implementation in `rgba.py`; [evaluation protocol](docs/validation.md) |

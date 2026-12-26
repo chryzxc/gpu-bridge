@@ -13,9 +13,40 @@ printf '%s\n' '{"op":"sum","data":"0102"}' | ./gpu-bridge send "$Q" json
 
 The first command counts overlapping UTF-8 patterns in up to 1 MiB of bytes. The second compares two concatenated equal-length raw RGBA frames (up to 1 MiB each), not PNG files. The third takes one `run` job. A successful request returns `result` or binary `hex`. A nonzero exit is not a valid result. Programs can also call `shared.exchange(path, request)` directly or send one newline-terminated JSON object per Unix stream connection. Status and stop use `{"status":true}` and `{"stop":true}`.
 
+## Request-specific routing
+
+Add `--receipt` to `send` for `logs`, `rgba` or `json` (or use `"receipt":true` in a socket job). For example:
+
+```sh
+printf 'retry retry' | ./gpu-bridge send "$Q" logs retry error --receipt
+```
+
+The usual `result` or `hex` stays at the top level. The optional `receipt` describes **that job**, not the most recent completion from any client. Without the flag or field, the reply shape is unchanged. Python callers can read `future.receipt` after `future.result()` succeeds; the socket adds the session's configured `backend`. Receipts do not include payloads, pattern contents, device IDs or client labels. Duplicate JSON fields are rejected. Controls require a single literal `true` field and cannot request receipts.
+
+| Field | Interpretation |
+| --- | --- |
+| `backend` | Configured session: `native`, `pocl` (CPU OpenCL) or `gpu`. Not proof of execution. |
+| `route` | `cpu` returns the native answer. `verified` returns a matching candidate and still pays for CPU verification. |
+| `reason` | `calibration` or `qualified` for a verified candidate. CPU reasons include `native-only`, `not-faster`, `budget`, `shortcut`, `stopped`, `fallback` (failed attempt) and `fault` (offload disabled). |
+| `op`, `bytes` | Operation and first input length only. Not the total budget charge. |
+| `queue_ns`, `cpu_ns`, `total_ns` | Time before native work, native wall time, and overall server time since submission. Socket transport is excluded. |
+| `batch`, `cold`, `device_ns` | Verified jobs only: candidate batch size, engine startup flag and candidate time for the **whole** batch. Do not add it across peers. |
+
+`send` and `shared.exchange()` add `client_ns` from encoding the request through decoding the response, including the connection, server work and socket close. `client_encode_ns` and `client_decode_ns` measure the JSON framing and parsing portions of that interval. The server cannot supply these fields to raw socket clients or in `status`. The difference between `client_ns` and `total_ns` includes work on **both** sides of the socket, not just transfer time. It excludes CLI startup, preparing the inputs (including hex conversion) and printing the answer. Compare the full application against a separate native baseline before claiming savings.
+
+## Admission and limits
+
 Native is the default. In an approved isolated CPU OpenCL lab add `--backend pocl --approved-lab`. The first eligible request starts one child. The engine retains search data in its bounded cache between calls, even when idle. Four requests can be grouped over a 4 ms window. Admission closes after 256 connections (including status), stop, or the chosen duration (1–60 seconds). Up to eight clients run concurrently; excess connections may close. Stop cancels device dispatch and allows accepted jobs to finish on CPU within the session deadline. Requests that time out before dispatch are cancelled. A running native calculation may finish after admission closes. Use a short private temporary directory for Unix socket path limits.
 
-Physical mode is **not** the controlled local check. Only in a separately approved disposable lab with a five-second external process-group watchdog, exclusive device access and a recovery plan, use `--backend gpu --approved-lab --seconds 4 --device PCI_ADDRESS`. No automatic selection. Device work is limited to 16 groups and 1 MiB cumulative job data including resize output. The guard requires 2 GiB spare plus 8 MiB at admission, samples no older than 0.5 s and temperature below 65 °C. A hung driver can defeat process termination. A fault disables offload for the remaining session; there is no automatic device retry.
+Physical mode is **not** the controlled local check. Only in a separately approved disposable lab with a five-second external process-group watchdog, exclusive device access and a recovery plan, use `--backend gpu --approved-lab --seconds 4 --device PCI_ADDRESS`. No automatic selection. Device work is limited to 16 groups and 1 MiB cumulative job data including resize output. The guard requires 2 GiB spare plus 8 MiB at admission, samples no older than 0.5 s and temperature below 65 °C. A hung driver can defeat process termination. A fault disables offload for the remaining session; there is no automatic device retry. When the supervisor reports a fault while idle, the next job stays on CPU with reason `fault` without attempting dispatch. A fault detected during an attempt yields `fallback`, and that batch cannot train the policy.
+
+The `gpu_budget` field of `send ... status` reports `bytes_left` and `groups_left` in physical mode, otherwise null. A dispatched job charges its input buffers, every search pattern (including duplicates) and resized output. These are logical bytes, not a VRAM measurement. Admission considers peers in queue order, then rechecks and charges the selected group just before sending it to the worker. A job that does not fit gets its native result with reason `budget`, without launching a worker for that job, using allowance or disabling later smaller jobs. The budget debit commits a physical dispatch. Cancellation recorded before this point prevents both the debit and the send, even if a status reader delayed the decision. After commitment the worker may already be sending: cancellation signals the watchdog but does not refund the attempt, even on pipe failure. A status snapshot is not a reservation. The separate one-shot `run --backend gpu` still rejects an oversized submission as a whole.
+
+Within the allowance, identical RGBA inputs, unchanged resize dimensions and searches where every pattern is longer than the input stay on the CPU (`shortcut`). These answers do not start the child, use allowance or train the routing policy. If a job is already over budget, `budget` takes precedence. Native search scans duplicate patterns once, preserves output order and uses non-overlapping counts only for patterns that cannot overlap themselves.
+
+The supervisor checks telemetry freshness before dispatch and after receiving a reply as well as in the watchdog. A stop request signals cancellation without waiting on a blocked pipe writer. When stop or expiry is observed before candidate acceptance, the router discards the candidate and does not train on it. An already computed native answer can be returned with reason `stopped`; queued requests that expire before native work fail. A per-call watchdog also covers the child startup reply. The external physical-lab watchdog remains mandatory.
+
+## Reading session statistics
 
 `watch` prints one JSON snapshot per second. Check `last.route` and `failed`, not just the configured backend. `uploads` and `launches` count search data uploads and search kernels. Busy percentage, where available, covers the entire selected GPU, not just this process. Missing metrics are null. `last.cpu_ns` is native wall time; `device_ns` charges the whole candidate batch; `total_ns` includes queueing and verification, not client transport. Startup is reported separately and the first cold observation does not train the warm policy. The policy groups by operation, size bucket, dimensions and pattern lengths. It stops exploring a bucket after a slow observation and needs three warm observations below 80% of native time to qualify. A batch contributes at most one observation per bucket, using the fastest native reference in that bucket. Multiple jobs in a single batch cannot qualify a route on their own. History expires with the session.
 

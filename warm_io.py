@@ -48,9 +48,26 @@ def frames(router, stream, dims):
             yield f.result()
 
 
+def _unique_fields(pairs):
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError("duplicate field")
+    return obj
+
+
+def decode_request(line):
+    obj = json.loads(line, object_pairs_hook=_unique_fields)
+    if type(obj) is not dict:
+        raise ValueError("expected object")
+    return obj
+
+
 def parse_job(line):
-    obj = json.loads(line)
-    if not isinstance(obj, dict) or set(obj) - {
+    return parse_object(decode_request(line))
+
+
+def parse_object(obj):
+    if type(obj) is not dict or set(obj) - {
         "op",
         "data",
         "other",

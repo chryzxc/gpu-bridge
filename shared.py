@@ -7,13 +7,13 @@ import sys
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from tempfile import TemporaryDirectory
-from threading import BoundedSemaphore, Event
+from threading import BoundedSemaphore
 from time import monotonic, perf_counter_ns
 
 from shared_worker import Worker, child
 from telemetry import _slot
 from warm import MAX, Router
-from warm_io import parse_job
+from warm_io import decode_request, parse_object
 
 
 class Session:
@@ -42,13 +42,16 @@ class Session:
         self.end = monotonic() + seconds
         self.worker = Worker(backend, device, self.end, target, timeout)
         self.open_ns = None
-        self.stop = Event()
+        self.stop = self.worker.cancelled
+        budget = self.worker.budget
         self.router = Router(
             self.open if backend != "native" else None,
+            fits=budget.fits if budget is not None else None,
             calibrate=True,
             idle=0.05,
             retain=True,
             cancelled=self.stop,
+            fault=self.worker.fault,
             end=self.end,
         )
 
@@ -69,7 +72,6 @@ class Session:
         return self
 
     def cancel(self):
-        self.stop.set()
         self.worker.cancel()
 
     def __exit__(self, *args):
@@ -83,6 +85,7 @@ class Session:
         w = self.worker
         return {
             "backend": w.backend,
+            "gpu_budget": w.budget.remaining() if w.budget is not None else None,
             "completed": len(rows),
             "reasons": dict(Counter(row["reason"] for row in rows)),
             "operations": dict(Counter(row["op"] for row in rows)),
@@ -123,11 +126,35 @@ def receive(sock):
 
 
 def exchange(path, request):
+    start = perf_counter_ns()
+    frame = json.dumps(request).encode() + b"\n"
+    encoded = perf_counter_ns()
     with socket.socket(socket.AF_UNIX) as sock:
         sock.settimeout(12)
         sock.connect(path)
-        sock.sendall(json.dumps(request).encode() + b"\n")
-        return json.loads(receive(sock))
+        sock.sendall(frame)
+        payload = receive(sock)
+    received = perf_counter_ns()
+    reply = json.loads(payload)
+    decoded = perf_counter_ns()
+    # Only this side observes the round trip. Never attribute the difference
+    # from server total to transport alone, or use it as a CPU savings claim.
+    if isinstance(reply, dict) and isinstance(reply.get("receipt"), dict):
+        reply["receipt"].update(
+            client_ns=decoded - start,
+            client_encode_ns=encoded - start,
+            client_decode_ns=decoded - received,
+        )
+    return reply
+
+
+def submission(obj):
+    fields = obj.copy()
+    receipt = fields.pop("receipt", False)
+    if type(receipt) is not bool:
+        raise ValueError("expected boolean receipt")
+    job, source = parse_object(fields)
+    return job, source, receipt
 
 
 def handle(conn, session, slots):
@@ -135,15 +162,14 @@ def handle(conn, session, slots):
         with conn:
             conn.settimeout(1)
             try:
-                line = receive(conn)
-                obj = json.loads(line)
-                if obj == {"status": True}:
+                obj = decode_request(receive(conn))
+                if len(obj) == 1 and obj.get("status") is True:
                     reply = session.status()
-                elif obj == {"stop": True}:
+                elif len(obj) == 1 and obj.get("stop") is True:
                     session.cancel()
                     reply = {"stopping": True}
                 else:
-                    job, source = parse_job(line)
+                    job, source, receipt = submission(obj)
                     future = session.submit(job, source)
                     try:
                         result = future.result(timeout=11)
@@ -156,6 +182,11 @@ def handle(conn, session, slots):
                         if type(result) is bytes
                         else {"result": result}
                     )
+                    if receipt:
+                        # Global history may already refer to a different client.
+                        reply["receipt"] = dict(
+                            future.receipt, backend=session.worker.backend
+                        )
             except Exception:  # noqa: BLE001 - isolate malformed requests or telemetry failures
                 reply = {"error": "invalid, expired or busy"}
             conn.sendall(json.dumps(reply).encode() + b"\n")
@@ -200,6 +231,9 @@ def register(commands):
     c.add_argument("path")
     c.add_argument("mode", choices=["logs", "rgba", "json", "status", "stop", "watch"])
     c.add_argument("patterns", nargs="*")
+    c.add_argument(
+        "--receipt", action="store_true", help="include routing and timing for this job"
+    )
 
 
 def dispatch(args, parser):
@@ -214,6 +248,8 @@ def dispatch(args, parser):
                 serve(session)
             return
         mode = args.mode
+        if args.receipt and mode not in ("json", "logs", "rgba"):
+            parser.error("--receipt requires a job")
         if mode == "watch":
             from time import sleep
 
@@ -230,8 +266,8 @@ def dispatch(args, parser):
             line = sys.stdin.buffer.readline(4 * MAX + 4097)
             if len(line) > 4 * MAX + 4096:
                 raise ValueError()
-            parse_job(line)
-            request = json.loads(line)
+            request = decode_request(line)
+            submission(request)
         else:
             limit = MAX if mode == "logs" else 2 * MAX
             data = sys.stdin.buffer.read(limit + 1)
@@ -250,6 +286,8 @@ def dispatch(args, parser):
                     "data": data[:half].hex(),
                     "other": data[half:].hex(),
                 }
+        if args.receipt:
+            request["receipt"] = True
         reply = exchange(args.path, request)
         print(json.dumps(reply))
         if "error" in reply:

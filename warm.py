@@ -56,6 +56,14 @@ class Job:
         elif self.keys:
             raise ValueError("unexpected patterns")
 
+    @property
+    def device_bytes(self):
+        """Logical input plus resized output; cache hits count in full."""
+        size = len(self.data) + len(self.other) + sum(map(len, self.keys))
+        if self.op == "resize":
+            size += 4 * self.dims[2] * self.dims[3]
+        return size
+
 
 def discover(kind, data, other=b"", keys=(), dims=()):
     if kind == "auto":
@@ -93,14 +101,29 @@ def native(j):
         )
     if j.op == "resize":
         w, h, x, y = j.dims
+        if (w, h) == (x, y):
+            return a
         out = bytearray(4 * x * y)
         for i in range(x * y):
             p = 4 * ((i // x * h // y) * w + (i % x) * w // x)
             out[4 * i : 4 * i + 4] = a[p : p + 4]
         return bytes(out)
-    from candidate import native as search
+    # Short patterns without a proper prefix that is also a suffix
+    # cannot overlap. Count them in C; scan each other distinct key once.
+    counts = {}
+    overlapping = []
+    for key in dict.fromkeys(j.keys):
+        if len(key) > len(a):
+            counts[key] = 0
+        elif any(key.startswith(key[i:]) for i in range(1, len(key))):
+            overlapping.append(key)
+        else:
+            counts[key] = a.count(key)
+    if overlapping:
+        from candidate import native as search
 
-    return search(a, j.keys)
+        counts.update(zip(overlapping, search(a, tuple(overlapping)), strict=True))
+    return [counts[key] for key in j.keys]
 
 
 def qualify(pairs):
@@ -138,6 +161,14 @@ def exact(a, b):
     return a == b
 
 
+class JobFuture(Future):
+    """Read receipt after result() succeeds; it never aliases router history."""
+
+    def __init__(self):
+        super().__init__()
+        self.receipt = {}
+
+
 class Router:
     def __init__(
         self,
@@ -147,8 +178,11 @@ class Router:
         idle=0.25,
         retain=False,
         cancelled=None,
+        fault=None,
         end=float("inf"),
+        fits=None,
     ):
+        self.fits, self.fault = fits, fault
         self.cancelled, self.end = cancelled, end
         self.retain = retain
         if not 0.01 <= idle <= 1:
@@ -171,7 +205,7 @@ class Router:
     def submit(self, j, *, source="app"):
         if type(j) is not Job or type(source) is not str or not 1 <= len(source) <= 64:
             raise ValueError("job")
-        f = Future()
+        f = JobFuture()
         with self.lock:
             if self.closed:
                 raise RuntimeError("closed")
@@ -203,7 +237,8 @@ class Router:
                         self._release()
                     continue
                 # Only wait for peers when the first job can use the device.
-                wait = 0.004 if self._eligible(group[0][0]) else 0.0
+                reason = self._reason(group[0][0])
+                wait = 0.004 if reason in ("qualified", "calibration") else 0.0
                 end = min(self.end, monotonic() + wait)
                 while len(group) < 4:
                     try:
@@ -222,17 +257,50 @@ class Router:
         finally:
             self._release()
 
-    def _eligible(self, j):
-        return (
-            self.factory is not None
-            and not self.failed
-            and not (self.cancelled and self.cancelled.is_set())
-            and j.op in OPS
-            and (self.policy.use(j) or self.calibrate and self.policy.explore(j))
+    def _stopped(self):
+        return monotonic() >= self.end or (
+            self.cancelled is not None and self.cancelled.is_set()
         )
+
+    def _disabled(self):
+        # A supervisor can fault between calls. Retire the engine on the
+        # router thread rather than dispatching just to rediscover the fault.
+        if not self.failed and self.fault is not None and self.fault.is_set():
+            self.failed = True
+            self._release()
+        return self.failed
+
+    def _reason(self, j, selected_bytes=0, result=None):
+        if self._stopped():
+            return "stopped"
+        if self._disabled():
+            return "fault"
+        if self.factory is None or j.op not in OPS:
+            return "native-only"
+        if self.fits is not None:
+            try:
+                if not self.fits(selected_bytes + j.device_bytes):
+                    return "budget"
+            except Exception:  # noqa: BLE001 - keep the native queue alive
+                self.failed = True
+                self._release()
+                return "fault"
+        # Known answers neither consume a dispatch nor train a timing bucket.
+        if (
+            (j.op == "diff" and (j.data == j.other if result is None else result == 0))
+            or (j.op == "resize" and j.dims[:2] == j.dims[2:])
+            or (j.op == "search" and all(len(key) > len(j.data) for key in j.keys))
+        ):
+            return "shortcut"
+        if self.policy.use(j):
+            return "qualified"
+        if self.calibrate and self.policy.explore(j):
+            return "calibration"
+        return "not-faster"
 
     def _process(self, group):
         pending = []
+        selected_bytes = 0
         for j, f, source, stamp in group:
             if not f.set_running_or_notify_cancel():
                 continue
@@ -248,42 +316,50 @@ class Router:
             cpu = perf_counter_ns() - start
             record = {"op": j.op, "bytes": len(j.data), "cpu_ns": cpu, "route": "cpu"}
             record["queue_ns"] = start - stamp
-            if self._eligible(j):
-                record["reason"] = "qualified" if self.policy.use(j) else "calibration"
+            # Only this thread dispatches. Skip an oversized peer, but let
+            # smaller jobs in this same batch use the remaining allowance.
+            reason = self._reason(j, selected_bytes, result)
+            record["reason"] = reason
+            if reason in ("qualified", "calibration"):
                 pending.append((j, f, result, record, stamp))
+                selected_bytes += j.device_bytes
             else:
-                record["reason"] = (
-                    "stopped"
-                    if self.cancelled and self.cancelled.is_set()
-                    else "fault"
-                    if self.failed
-                    else "native-only"
-                    if not self.factory or j.op not in OPS
-                    else "not-faster"
-                )
                 self._finish(f, result, record, stamp)
         if not pending:
             return
-        if monotonic() >= self.end or (self.cancelled and self.cancelled.is_set()):
-            for _, f, result, rec, stamp in pending:
-                rec["reason"] = "stopped"
-                self._finish(f, result, rec, stamp)
+        if self._stopped():
+            self._native_batch(pending, "stopped")
+            return
+        if self._disabled():
+            self._native_batch(pending, "fault")
             return
         start = perf_counter_ns()
         try:
             cold = self.engine is None
             if cold:
                 self.engine = self.factory()
+            if self._stopped():
+                raise TimeoutError("stopped during startup")
             actual = self.engine.run([t[0] for t in pending])
             elapsed = perf_counter_ns() - start
             if not exact(actual, [t[2] for t in pending]):
                 raise ValueError("mismatch")
+            if self.fault is not None and self.fault.is_set():
+                raise RuntimeError("worker fault during dispatch")
         except Exception as exc:  # noqa: BLE001 - fail closed on backend errors
-            self.failed = True
+            stopped = self._stopped()
+            if not stopped:
+                self.failed = True
             self._release()
-            for j, f, result, rec, stamp in pending:
-                rec.update(reason="fallback", fallback=type(exc).__name__)
-                self._finish(f, result, rec, stamp)
+            if stopped:
+                self._native_batch(pending, "stopped")
+            else:
+                self._native_batch(pending, "fallback", fallback=type(exc).__name__)
+            return
+        # A reply racing stop must not qualify a route or get a verified receipt.
+        if self._stopped():
+            self._release()
+            self._native_batch(pending, "stopped")
             return
         # A single dispatch is one observation, not four independent wins.
         # Compare the whole dispatch against the fastest reference per bucket.
@@ -302,7 +378,13 @@ class Router:
             )
             self._finish(f, value, rec, stamp)
 
+    def _native_batch(self, pending, reason, **details):
+        for _, f, result, record, stamp in pending:
+            record.update(reason=reason, **details)
+            self._finish(f, result, record, stamp)
+
     def _finish(self, f, result, rec, stamp):
         rec["total_ns"] = perf_counter_ns() - stamp
+        f.receipt = rec.copy()
         self.history.append(rec)
         f.set_result(result)
