@@ -49,7 +49,7 @@ Python callers can share one `warm.Router` and submit `warm.Job` objects from di
 
 For a separately approved disposable lab only, `warm_lab.run` accepts immutable groups of jobs and [explicit limits](docs/trial.md). It supervises one child across groups, checks identity and telemetry through shutdown, and rejects mismatches. An external watchdog is still mandatory. This is not the single-call local check. No device is enabled by default.
 
-Calibration compares backend time against native time by operation and size. It is a screening signal, not an end-to-end gain: verification repeats native work. `warm_report.release_gate` evaluates trusted, paired cold and warm measurements for one case across three independent sessions, alternating order. Supply full request wall times and process CPU times in nanoseconds; mark a session safe only after checking the [recovery criteria](docs/plan.md). This conservative screen requires more than 20% lower median latency, no p95 regression and lower CPU time. It neither authenticates evidence nor authorizes deployment.
+Calibration compares backend time against native time by operation and size. Verification still runs on the CPU. To assess end-to-end benefit, use `./gpu-bridge assess < measurements.json` on independently collected [paired application measurements](docs/qualification.md). It reports why each cold or warm phase failed, including cases where only one execution order wins. It does not probe hardware, change policy or authorize deployment.
 
 ### Scan application output
 
