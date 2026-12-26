@@ -1,0 +1,230 @@
+"""Foreground, same-user batch broker for trusted lab applications."""
+
+import json
+import os
+import socket
+import sys
+from concurrent.futures import ThreadPoolExecutor
+from tempfile import TemporaryDirectory
+from threading import BoundedSemaphore, Event
+from time import monotonic, perf_counter_ns
+
+from shared_worker import Worker, child
+from telemetry import _slot
+from warm import MAX, Router
+from warm_io import parse_job
+
+
+class Session:
+    def __init__(
+        self,
+        backend="native",
+        *,
+        approved=False,
+        seconds=30,
+        device=None,
+        target=child,
+        timeout=8,
+    ):
+        if (
+            backend not in ("native", "pocl", "gpu")
+            or type(seconds) is not int
+            or not 1 <= seconds <= (4 if backend == "gpu" else 60)
+        ):
+            raise ValueError("backend or duration")
+        if backend != "native" and approved is not True:
+            raise PermissionError("approved lab required")
+        if backend == "gpu":
+            _slot(device)
+        elif device is not None:
+            raise ValueError("unexpected device")
+        self.end = monotonic() + seconds
+        self.worker = Worker(backend, device, self.end, target, timeout)
+        self.open_ns = None
+        self.stop = Event()
+        self.router = Router(
+            self.open if backend != "native" else None,
+            calibrate=True,
+            idle=0.05,
+            retain=True,
+        )
+
+    def open(self):
+        start = perf_counter_ns()
+        try:
+            self.worker.start()
+            return self.worker
+        finally:
+            self.open_ns = perf_counter_ns() - start
+
+    def submit(self, job, source="app"):
+        if self.stop.is_set() or monotonic() >= self.end:
+            raise TimeoutError()
+        return self.router.submit(job, source=source)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        self.stop.set()
+        self.router.close()
+
+    def status(self):
+        rows = self.router.history.copy()
+        last = rows[-1] if rows else None
+        w = self.worker
+        return {
+            "backend": w.backend,
+            "completed": len(rows),
+            "queued": self.router.q.qsize(),
+            "verified": sum(x["route"] == "verified" for x in rows),
+            "fallbacks": sum("fallback" in x for x in rows),
+            "failed": self.router.failed or w.fault.is_set(),
+            "starts": w.starts,
+            "uploads": w.uploads,
+            "launches": w.launches,
+            "startup_ns": self.open_ns,
+            "gpu_busy_pct": None if w.stopped.is_set() or w.fault.is_set() else w.busy,
+            "temperature_c": None if w.stopped.is_set() or w.fault.is_set() else w.temp,
+            "cpu_saved_ns": None,
+            "last": last,
+            "remaining_s": round(max(0, self.end - monotonic()), 2),
+        }
+
+
+def receive(sock):
+    with sock.makefile("rb") as stream:
+        line = stream.readline(4 * MAX + 4097)
+    if not line.endswith(b"\n") or len(line) > 4 * MAX + 4096:
+        raise ValueError("invalid frame")
+    return line
+
+
+def exchange(path, request):
+    with socket.socket(socket.AF_UNIX) as sock:
+        sock.settimeout(12)
+        sock.connect(path)
+        sock.sendall(json.dumps(request).encode() + b"\n")
+        return json.loads(receive(sock))
+
+
+def handle(conn, session, slots):
+    try:
+        with conn:
+            conn.settimeout(1)
+            try:
+                line = receive(conn)
+                obj = json.loads(line)
+                if obj == {"status": True}:
+                    reply = session.status()
+                elif obj == {"stop": True}:
+                    session.stop.set()
+                    reply = {"stopping": True}
+                else:
+                    job, source = parse_job(line)
+                    result = session.submit(job, source).result(timeout=11)
+                    reply = (
+                        {"hex": result.hex()}
+                        if type(result) is bytes
+                        else {"result": result}
+                    )
+            except Exception:  # noqa: BLE001 - isolate malformed requests or telemetry failures
+                reply = {"error": "invalid, expired or busy"}
+            conn.sendall(json.dumps(reply).encode() + b"\n")
+    except OSError:
+        pass
+    finally:
+        slots.release()
+
+
+def serve(session):
+    slots = BoundedSemaphore(8)
+    with (
+        TemporaryDirectory(prefix="gb-") as folder,
+        socket.socket(socket.AF_UNIX) as server,
+        ThreadPoolExecutor(8) as pool,
+    ):
+        path = os.path.join(folder, "queue")
+        server.bind(path)
+        server.listen(8)
+        server.settimeout(0.05)
+        print(json.dumps({"socket": path}), flush=True)
+        count = 0
+        while count < 256 and not session.stop.is_set() and monotonic() < session.end:
+            try:
+                conn, _ = server.accept()
+            except TimeoutError:
+                continue
+            count += 1
+            if slots.acquire(False):
+                pool.submit(handle, conn, session, slots)
+            else:
+                conn.close()
+
+
+def register(commands):
+    s = commands.add_parser("session", allow_abbrev=False)
+    s.add_argument("--backend", choices=["native", "pocl", "gpu"], default="native")
+    s.add_argument("--seconds", type=int, default=30)
+    s.add_argument("--device")
+    s.add_argument("--approved-lab", action="store_true")
+    c = commands.add_parser("send", allow_abbrev=False)
+    c.add_argument("path")
+    c.add_argument("mode", choices=["logs", "rgba", "json", "status", "stop", "watch"])
+    c.add_argument("patterns", nargs="*")
+
+
+def dispatch(args, parser):
+    try:
+        if args.command == "session":
+            with Session(
+                args.backend,
+                approved=args.approved_lab,
+                seconds=args.seconds,
+                device=args.device,
+            ) as session:
+                serve(session)
+            return
+        mode = args.mode
+        if mode == "watch":
+            from time import sleep
+
+            for _ in range(60):
+                row = exchange(args.path, {"status": True})
+                print(json.dumps(row), flush=True)
+                if row["remaining_s"] <= 1:
+                    return
+                sleep(1)
+            return
+        if mode in ("status", "stop"):
+            request = {mode: True}
+        elif mode == "json":
+            line = sys.stdin.buffer.readline(4 * MAX + 4097)
+            if len(line) > 4 * MAX + 4096:
+                raise ValueError()
+            parse_job(line)
+            request = json.loads(line)
+        else:
+            limit = MAX if mode == "logs" else 2 * MAX
+            data = sys.stdin.buffer.read(limit + 1)
+            if len(data) > limit:
+                raise ValueError()
+            if mode == "logs":
+                request = {
+                    "op": "search",
+                    "data": data.hex(),
+                    "keys": [k.encode().hex() for k in args.patterns],
+                }
+            else:
+                half = len(data) // 2
+                request = {
+                    "op": "diff",
+                    "data": data[:half].hex(),
+                    "other": data[half:].hex(),
+                }
+        reply = exchange(args.path, request)
+        print(json.dumps(reply))
+        if "error" in reply:
+            parser.exit(1)
+    except (ValueError, KeyError, TypeError, RecursionError, OSError, PermissionError):
+        parser.error("invalid request or unavailable session")

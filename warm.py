@@ -139,7 +139,8 @@ def exact(a, b):
 
 
 class Router:
-    def __init__(self, factory=None, *, calibrate=False, idle=0.25):
+    def __init__(self, factory=None, *, calibrate=False, idle=0.25, retain=False):
+        self.retain = retain
         if not 0.01 <= idle <= 1:
             raise ValueError("idle")
         self.factory, self.calibrate, self.idle = factory, calibrate, idle
@@ -186,7 +187,8 @@ class Router:
                 try:
                     group = [self.q.get(timeout=self.idle)]
                 except Empty:
-                    self._release()
+                    if not self.retain:
+                        self._release()
                     continue
                 end = monotonic() + 0.004
                 while len(group) < 4:
@@ -225,6 +227,13 @@ class Router:
             ):
                 pending.append((j, f, result, record, stamp))
             else:
+                record["reason"] = (
+                    "fault"
+                    if self.failed
+                    else "native-only"
+                    if not self.factory or j.op not in OPS
+                    else "not-faster"
+                )
                 self._finish(f, result, record, stamp)
         if not pending:
             return
@@ -246,7 +255,8 @@ class Router:
             return
         for (j, f, _, rec, stamp), value in zip(pending, actual):
             # Charge whole batch latency to each request, not an optimistic fraction.
-            self.policy.record(j, rec["cpu_ns"], elapsed)
+            if not (cold and self.retain):
+                self.policy.record(j, rec["cpu_ns"], elapsed)
             rec.update(
                 route="verified", batch=len(actual), cold=cold, device_ns=elapsed
             )
