@@ -301,8 +301,10 @@ class Router:
                     continue
                 # Zero wait drains ready peers without a speculative admission.
                 wait = 0.0
-                if self.batch_wait_ms and self._reason(group[0][0]) in (
-                    "qualified", "calibration"
+                if (
+                    self.batch_wait_ms
+                    and not group[0][1].cancelled()
+                    and self._reason(group[0][0]) in ("qualified", "calibration")
                 ):
                     wait = self.batch_wait_ms / 1000
                 end = min(self.end, monotonic() + wait)
@@ -311,7 +313,8 @@ class Router:
                         group.append(self.q.get(timeout=max(0, end - monotonic())))
                     except Empty:
                         break
-                group = [t for t in group if not t[1].cancelled()]
+                # Even cancelled entries need set_running_or_notify_cancel()
+                # in _process so concurrent wait()/as_completed() callers wake.
                 try:
                     self._process(group)
                 except Exception as exc:  # noqa: BLE001 - fail closed on backend errors

@@ -5,7 +5,7 @@ import os
 import socket
 import sys
 from collections import Counter
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
 from tempfile import TemporaryDirectory
 from threading import BoundedSemaphore
 from time import monotonic, perf_counter_ns
@@ -109,21 +109,29 @@ class Session:
         }
 
 
-def receive(sock):
-    end = monotonic() + sock.gettimeout()
+FRAME_LIMIT = 4 * MAX + 4096
+
+
+def _remaining(end):
+    seconds = end - monotonic()
+    if seconds <= 0:
+        raise TimeoutError()
+    return seconds
+
+
+def receive(sock, *, end=None):
+    if end is None:
+        end = monotonic() + sock.gettimeout()
     line = bytearray()
-    while len(line) <= 4 * MAX + 4096:
-        remaining = end - monotonic()
-        if remaining <= 0:
-            raise TimeoutError()
-        sock.settimeout(remaining)
-        block = sock.recv(65536)
+    while len(line) <= FRAME_LIMIT:
+        sock.settimeout(_remaining(end))
+        block = sock.recv(min(65536, FRAME_LIMIT + 1 - len(line)))
         if not block:
             break
         line.extend(block)
         if b"\n" in block:
             break
-    if not line.endswith(b"\n") or len(line) > 4 * MAX + 4096:
+    if not line.endswith(b"\n") or len(line) > FRAME_LIMIT:
         raise ValueError("invalid frame")
     return line
 
@@ -131,12 +139,16 @@ def receive(sock):
 def exchange(path, request):
     start = perf_counter_ns()
     frame = json.dumps(request).encode() + b"\n"
+    if len(frame) > FRAME_LIMIT:
+        raise ValueError("invalid frame")
     encoded = perf_counter_ns()
+    end = monotonic() + 12
     with socket.socket(socket.AF_UNIX) as sock:
-        sock.settimeout(12)
+        sock.settimeout(_remaining(end))
         sock.connect(path)
+        sock.settimeout(_remaining(end))
         sock.sendall(frame)
-        payload = receive(sock)
+        payload = receive(sock, end=end)
     received = perf_counter_ns()
     reply = json.loads(payload)
     decoded = perf_counter_ns()
@@ -176,7 +188,7 @@ def handle(conn, session, slots):
                     future = session.submit(job, source)
                     try:
                         result = future.result(timeout=11)
-                    except TimeoutError:
+                    except (FutureTimeout, TimeoutError):
                         if not future.cancel() and not future.done():
                             session.cancel()
                         raise
@@ -192,6 +204,9 @@ def handle(conn, session, slots):
                         )
             except Exception:  # noqa: BLE001 - isolate malformed requests or telemetry failures
                 reply = {"error": "invalid, expired or busy"}
+            # receive() tightens the read timeout on each fragment. Do not
+            # accidentally reuse a near-zero read budget for the response.
+            conn.settimeout(1)
             conn.sendall(json.dumps(reply).encode() + b"\n")
     except OSError:
         pass
@@ -271,8 +286,8 @@ def dispatch(args, parser):
         if mode in ("status", "stop"):
             request = {mode: True}
         elif mode == "json":
-            line = sys.stdin.buffer.readline(4 * MAX + 4097)
-            if len(line) > 4 * MAX + 4096:
+            line = sys.stdin.buffer.readline(FRAME_LIMIT + 1)
+            if len(line) > FRAME_LIMIT:
                 raise ValueError()
             request = decode_request(line)
             submission(request)

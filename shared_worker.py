@@ -142,6 +142,12 @@ class Worker:
                 or self.fault.is_set()
             ):
                 raise TimeoutError()
+            # A reply buffered in the pipe can outlive its sender. Check at
+            # the debit as well as after receive; no refund after commitment.
+            proc = self.process
+            if proc is not None and proc.pid is not None and not proc.is_alive():
+                self.fault.set()
+                raise RuntimeError("worker exited")
             # Do not rely on the watchdog thread being scheduled between calls.
             if monotonic() < self.deadline and (before_sample or not self._stale()):
                 yield

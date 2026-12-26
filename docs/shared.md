@@ -13,6 +13,8 @@ printf '%s\n' '{"op":"sum","data":"0102"}' | ./gpu-bridge send "$Q" json
 
 The first command counts overlapping UTF-8 patterns in up to 1 MiB of bytes. The second compares two concatenated equal-length raw RGBA frames (up to 1 MiB each), not PNG files. The third takes one `run` job. A successful request returns `result` or binary `hex`. A nonzero exit is not a valid result. Programs can also call `shared.exchange(path, request)` directly or send one newline-terminated JSON object per Unix stream connection. Status and stop use `{"status":true}` and `{"stop":true}`.
 
+Each encoded frame, including its newline, is limited to 4 MiB plus 4 KiB. `exchange` shares one 12-second socket budget across connect, send and reply reads. Encoding and decoding are outside that deadline. The server allows one second to read a request, up to 11 seconds to wait for its job and a separate second to send a reply. A client timeout does not prove the job never started. A server wait timeout cancels queued work or requests a session stop if the job is still running. A worker exit observed before the GPU debit blocks the send; one detected with a buffered reply invalidates the reply without a refund. These checks cannot predict a later exit.
+
 ## Request-specific routing
 
 Add `--receipt` to `send` for `logs`, `rgba` or `json` (or use `"receipt":true` in a socket job). For example:
