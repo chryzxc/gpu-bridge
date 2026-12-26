@@ -139,7 +139,17 @@ def exact(a, b):
 
 
 class Router:
-    def __init__(self, factory=None, *, calibrate=False, idle=0.25, retain=False):
+    def __init__(
+        self,
+        factory=None,
+        *,
+        calibrate=False,
+        idle=0.25,
+        retain=False,
+        cancelled=None,
+        end=float("inf"),
+    ):
+        self.cancelled, self.end = cancelled, end
         self.retain = retain
         if not 0.01 <= idle <= 1:
             raise ValueError("idle")
@@ -168,10 +178,12 @@ class Router:
             self.q.put_nowait((j, f, source, perf_counter_ns()))
         return f
 
-    def close(self):
+    def close(self, timeout=None):
         with self.lock:
             self.closed = True
-        self.thread.join()
+        self.thread.join(timeout)
+        if self.thread.is_alive():
+            raise TimeoutError("router shutdown deadline")
 
     def _release(self):
         if self.engine is not None:
@@ -196,7 +208,7 @@ class Router:
                         group.append(self.q.get(timeout=max(0, end - monotonic())))
                     except Empty:
                         break
-                group = [t for t in group if t[1].set_running_or_notify_cancel()]
+                group = [t for t in group if not t[1].cancelled()]
                 try:
                     self._process(group)
                 except Exception as exc:  # noqa: BLE001 - fail closed on backend errors
@@ -211,6 +223,11 @@ class Router:
     def _process(self, group):
         pending = []
         for j, f, source, stamp in group:
+            if not f.set_running_or_notify_cancel():
+                continue
+            if monotonic() >= self.end:
+                f.set_exception(TimeoutError("session expired"))
+                continue
             start = perf_counter_ns()
             try:
                 result = native(j)
@@ -236,6 +253,11 @@ class Router:
                 )
                 self._finish(f, result, record, stamp)
         if not pending:
+            return
+        if monotonic() >= self.end or (self.cancelled and self.cancelled.is_set()):
+            for _, f, result, rec, stamp in pending:
+                rec["reason"] = "stopped"
+                self._finish(f, result, rec, stamp)
             return
         start = perf_counter_ns()
         try:

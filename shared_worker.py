@@ -2,7 +2,7 @@
 
 import multiprocessing as mp
 from contextlib import nullcontext
-from threading import Event, Thread
+from threading import Event, Lock, Thread
 from time import monotonic
 
 from lab_guard import Guard, Limits
@@ -49,6 +49,8 @@ class Worker:
         self.process = self.watch = self.timer = None
         self.deadline = end
         self.stopped = Event()
+        self.cancelled = Event()
+        self.gate = Lock()
         self.fault = Event()
         self.starts = self.uploads = self.launches = self.used = self.calls = 0
         self.busy = self.temp = None
@@ -65,9 +67,23 @@ class Worker:
                 except (OSError, ValueError):
                     self.busy = None
                 if monotonic() >= self.end:
-                    raise TimeoutError()
+                    return
         except Exception:  # noqa: BLE001 - fail closed on telemetry loss
             self.abort()
+
+    def cancel(self):
+        self.cancelled.set()
+        with self.gate:
+            if (
+                self.process is not None
+                and self.process.pid is not None
+                and self.process.is_alive()
+            ):
+                self.process.kill()
+
+    def check(self):
+        if self.cancelled.is_set() or monotonic() >= self.end or self.fault.is_set():
+            raise TimeoutError()
 
     def abort(self):
         self.fault.set()
@@ -78,7 +94,12 @@ class Worker:
         # Remain independent of device reads and potentially blocked pipe I/O.
         while not self.stopped.wait(0.01):
             now = monotonic()
-            if now >= min(self.end, self.deadline) or (
+            if now >= self.end:
+                self.cancelled.set()
+                if self.process.is_alive():
+                    self.process.kill()
+                return
+            if now >= self.deadline or (
                 self.backend == "gpu" and now - self.sample_at > 0.5
             ):
                 self.abort()
@@ -94,6 +115,7 @@ class Worker:
         raise TimeoutError("session deadline or telemetry fault")
 
     def start(self):
+        self.check()
         ctx = mp.get_context("spawn")
         slot = None
         if self.backend == "gpu":
@@ -116,8 +138,11 @@ class Worker:
         )
         deadline = min(self.end, monotonic() + self.timeout)
         try:
-            self.process.start()
-            self.starts += 1
+            with self.gate:
+                self.check()
+                self.process.start()
+                other.close()
+                self.starts += 1
             self.timer = Thread(target=self._deadline, daemon=True)
             self.timer.start()
             if self.watch:
@@ -146,7 +171,9 @@ class Worker:
             raise ValueError("session budget")
         deadline = min(self.end, monotonic() + self.timeout)
         self.deadline = deadline
-        self.pipe.send(jobs)
+        with self.gate:
+            self.check()
+            self.pipe.send(jobs)
         rows, self.uploads, self.launches = self._receive(deadline)
         self.deadline = self.end
         return rows
@@ -156,7 +183,11 @@ class Worker:
         if proc is None or self.stopped.is_set():
             return
         if proc.pid is not None:
-            if proc.is_alive() and not self.fault.is_set():
+            if (
+                proc.is_alive()
+                and not self.fault.is_set()
+                and not self.cancelled.is_set()
+            ):
                 try:
                     self.pipe.send(None)
                 except OSError:

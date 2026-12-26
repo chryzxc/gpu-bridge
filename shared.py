@@ -47,6 +47,8 @@ class Session:
             calibrate=True,
             idle=0.05,
             retain=True,
+            cancelled=self.stop,
+            end=self.end,
         )
 
     def open(self):
@@ -65,9 +67,13 @@ class Session:
     def __enter__(self):
         return self
 
-    def __exit__(self, *args):
+    def cancel(self):
         self.stop.set()
-        self.router.close()
+        self.worker.cancel()
+
+    def __exit__(self, *args):
+        self.cancel()
+        self.router.close(timeout=1)
 
     def status(self):
         rows = self.router.history.copy()
@@ -93,8 +99,19 @@ class Session:
 
 
 def receive(sock):
-    with sock.makefile("rb") as stream:
-        line = stream.readline(4 * MAX + 4097)
+    end = monotonic() + sock.gettimeout()
+    line = bytearray()
+    while len(line) <= 4 * MAX + 4096:
+        remaining = end - monotonic()
+        if remaining <= 0:
+            raise TimeoutError()
+        sock.settimeout(remaining)
+        block = sock.recv(65536)
+        if not block:
+            break
+        line.extend(block)
+        if b"\n" in block:
+            break
     if not line.endswith(b"\n") or len(line) > 4 * MAX + 4096:
         raise ValueError("invalid frame")
     return line
@@ -118,11 +135,17 @@ def handle(conn, session, slots):
                 if obj == {"status": True}:
                     reply = session.status()
                 elif obj == {"stop": True}:
-                    session.stop.set()
+                    session.cancel()
                     reply = {"stopping": True}
                 else:
                     job, source = parse_job(line)
-                    result = session.submit(job, source).result(timeout=11)
+                    future = session.submit(job, source)
+                    try:
+                        result = future.result(timeout=11)
+                    except TimeoutError:
+                        if not future.cancel() and not future.done():
+                            session.cancel()
+                        raise
                     reply = (
                         {"hex": result.hex()}
                         if type(result) is bytes
