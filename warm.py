@@ -1,0 +1,252 @@
+"""Application-neutral bounded queue. No device access on import or by default."""
+
+import zlib
+from collections import deque
+from concurrent.futures import Future
+from dataclasses import dataclass
+from queue import Empty, Queue
+from threading import Lock, Thread
+from time import monotonic, perf_counter_ns
+
+MAX = 1 << 20
+OPS = ("diff", "resize", "sum", "search")
+
+
+@dataclass(frozen=True)
+class Job:
+    op: str
+    data: bytes
+    other: bytes = b""
+    keys: tuple = ()
+    dims: tuple = ()
+
+    def __post_init__(self):
+        if (
+            type(self.op) is not str
+            or self.op not in OPS + ("compress", "decompress")
+            or type(self.data) is not bytes
+            or not 0 < len(self.data) <= MAX
+            or type(self.other) is not bytes
+            or type(self.keys) is not tuple
+            or type(self.dims) is not tuple
+        ):
+            raise ValueError("invalid operation or payload")
+        if self.op == "diff":
+            if len(self.data) % 4 or len(self.data) != len(self.other):
+                raise ValueError("expected equal packed RGBA buffers")
+        elif self.other:
+            raise ValueError("unexpected second buffer")
+        if self.op == "resize":
+            if len(self.dims) != 4 or any(
+                type(x) is not int or not 1 <= x <= 65535 for x in self.dims
+            ):
+                raise ValueError("invalid dimensions")
+            w, h, x, y = self.dims
+            if w * h * 4 != len(self.data) or x * y * 4 > MAX:
+                raise ValueError("image size")
+        elif self.dims:
+            raise ValueError("unexpected dimensions")
+        if self.op == "search":
+            if not 1 <= len(self.keys) <= 16 or any(
+                type(k) is not bytes or not 1 <= len(k) <= 32 for k in self.keys
+            ):
+                raise ValueError("invalid patterns")
+        elif self.keys:
+            raise ValueError("unexpected patterns")
+
+
+def discover(kind, *args, **kwargs):
+    aliases = {
+        "frame": "resize",
+        "image": "resize",
+        "screenshot": "diff",
+        "bytes": "sum",
+        "text": "search",
+    }
+    return Job(aliases.get(kind, kind), *args, **kwargs)
+
+
+def native(j):
+    a = j.data
+    if j.op == "sum":
+        return sum(a)
+    if j.op == "compress":
+        return zlib.compress(a)
+    if j.op == "decompress":
+        z = zlib.decompressobj()
+        out = z.decompress(a, MAX + 1)
+        if len(out) > MAX or not z.eof or z.unused_data:
+            raise ValueError("invalid stream")
+        return out
+    if j.op == "diff":
+        if a == j.other:
+            return 0
+        return sum(
+            x != y
+            for x, y in zip(memoryview(a).cast("I"), memoryview(j.other).cast("I"))
+        )
+    if j.op == "resize":
+        w, h, x, y = j.dims
+        out = bytearray(4 * x * y)
+        for i in range(x * y):
+            p = 4 * ((i // x * h // y) * w + (i % x) * w // x)
+            out[4 * i : 4 * i + 4] = a[p : p + 4]
+        return bytes(out)
+    from candidate import native as search
+
+    return search(a, j.keys)
+
+
+def qualify(pairs):
+    return len(pairs) >= 3 and all(
+        type(a) is int and type(b) is int and 0 < b * 5 < a * 4 for a, b in pairs
+    )
+
+
+class Policy:
+    def __init__(self):
+        self.times = {}
+
+    def key(self, j):
+        return (j.op, len(j.data).bit_length(), j.dims, tuple(map(len, j.keys)))
+
+    def record(self, j, cpu, device):
+        k = self.key(j)
+        if k not in self.times and len(self.times) >= 256:
+            self.times.pop(next(iter(self.times)))
+        self.times.setdefault(k, deque(maxlen=5)).append((cpu, device))
+
+    def use(self, j):
+        return qualify(self.times.get(self.key(j), ()))
+
+    def explore(self, j):
+        samples = self.times.get(self.key(j), ())
+        return len(samples) < 3 and all(b * 5 < a * 4 for a, b in samples)
+
+
+def exact(a, b):
+    if type(a) is not type(b):
+        return False
+    if type(a) is list:
+        return len(a) == len(b) and all(exact(x, y) for x, y in zip(a, b))
+    return a == b
+
+
+class Router:
+    def __init__(self, factory=None, *, calibrate=False, idle=0.25):
+        if not 0.01 <= idle <= 1:
+            raise ValueError("idle")
+        self.factory, self.calibrate, self.idle = factory, calibrate, idle
+        self.policy = Policy()
+        self.history = deque(maxlen=256)
+        self.q, self.lock = Queue(16), Lock()
+        self.closed = self.failed = False
+        self.engine = None
+        self.thread = Thread(target=self._serve, daemon=True)
+        self.thread.start()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        self.close()
+
+    def submit(self, j, *, source="app"):
+        if type(j) is not Job or type(source) is not str or not 1 <= len(source) <= 64:
+            raise ValueError("job")
+        f = Future()
+        with self.lock:
+            if self.closed:
+                raise RuntimeError("closed")
+            self.q.put_nowait((j, f, source, perf_counter_ns()))
+        return f
+
+    def close(self):
+        with self.lock:
+            self.closed = True
+        self.thread.join()
+
+    def _release(self):
+        if self.engine is not None:
+            try:
+                self.engine.close()
+            except Exception:  # noqa: BLE001 - isolate individual request errors
+                self.failed = True
+            self.engine = None
+
+    def _serve(self):
+        try:
+            while not self.closed or not self.q.empty():
+                try:
+                    group = [self.q.get(timeout=self.idle)]
+                except Empty:
+                    self._release()
+                    continue
+                end = monotonic() + 0.004
+                while len(group) < 4:
+                    try:
+                        group.append(self.q.get(timeout=max(0, end - monotonic())))
+                    except Empty:
+                        break
+                group = [t for t in group if t[1].set_running_or_notify_cancel()]
+                try:
+                    self._process(group)
+                except Exception as exc:  # noqa: BLE001 - fail closed on backend errors
+                    self.failed = True
+                    self._release()
+                    for _, f, _, _ in group:
+                        if not f.done():
+                            f.set_exception(exc)
+        finally:
+            self._release()
+
+    def _process(self, group):
+        pending = []
+        for j, f, source, stamp in group:
+            start = perf_counter_ns()
+            try:
+                result = native(j)
+            except Exception as e:  # noqa: BLE001 - propagate through future
+                f.set_exception(e)
+                continue
+            cpu = perf_counter_ns() - start
+            record = {"op": j.op, "bytes": len(j.data), "cpu_ns": cpu, "route": "cpu"}
+            if (
+                self.factory
+                and not self.failed
+                and j.op in OPS
+                and (self.policy.use(j) or self.calibrate and self.policy.explore(j))
+            ):
+                pending.append((j, f, result, record, stamp))
+            else:
+                self._finish(f, result, record, stamp)
+        if not pending:
+            return
+        start = perf_counter_ns()
+        try:
+            cold = self.engine is None
+            if cold:
+                self.engine = self.factory()
+            actual = self.engine.run([t[0] for t in pending])
+            elapsed = perf_counter_ns() - start
+            if not exact(actual, [t[2] for t in pending]):
+                raise ValueError("mismatch")
+        except Exception as exc:  # noqa: BLE001 - fail closed on backend errors
+            self.failed = True
+            self._release()
+            for j, f, result, rec, stamp in pending:
+                rec.update(fallback=type(exc).__name__)
+                self._finish(f, result, rec, stamp)
+            return
+        for (j, f, _, rec, stamp), value in zip(pending, actual):
+            # Charge whole batch latency to each request, not an optimistic fraction.
+            self.policy.record(j, rec["cpu_ns"], elapsed)
+            rec.update(
+                route="verified", batch=len(actual), cold=cold, device_ns=elapsed
+            )
+            self._finish(f, value, rec, stamp)
+
+    def _finish(self, f, result, rec, stamp):
+        rec["total_ns"] = perf_counter_ns() - stamp
+        self.history.append(rec)
+        f.set_result(result)

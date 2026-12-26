@@ -1,0 +1,39 @@
+import unittest
+from time import monotonic
+from unittest.mock import patch
+
+from lab_guard import Limits, Sample
+from test_session import cpu
+from warm import Job
+from warm_lab import run
+
+
+class Lab(unittest.TestCase):
+    def test_supervision(self):
+        limits = Limits("0000:12:01.0", 65, 0.5, 8 << 20, 2 << 30, 5)
+        jobs = ((Job("sum", b"abc"),), (Job("diff", bytes(4), bytes(4)),))
+
+        def sample():
+            return Sample(limits.device, monotonic(), 30, 4 << 30)
+
+        with self.assertRaises(PermissionError):
+            run(jobs, limits=limits)
+        with patch("warm_lab.isolated") as child:
+            with self.assertRaises(PermissionError):
+                run(
+                    jobs,
+                    limits=limits,
+                    approved=True,
+                    factory=cpu,
+                    sample=lambda: Sample(limits.device, monotonic(), 65, 4 << 30),
+                )
+            child.assert_not_called()
+            child.return_value = [[294], [False]]
+            self.assertEqual(
+                run(jobs, limits=limits, approved=True, factory=cpu, sample=sample),
+                ([[294], [0]], "native"),
+            )
+        self.assertEqual(
+            run(jobs, limits=limits, approved=True, factory=cpu, sample=sample),
+            ([[294], [0]], "verified"),
+        )
