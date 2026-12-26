@@ -1,5 +1,9 @@
 # GPU Bridge
 
+## Shared sessions
+
+Use a [bounded foreground session](docs/shared.md) to submit work from multiple trusted processes, reuse search buffers and inspect routing and fallback statistics. No background installation or automatic interception.
+
 ## Quick start
 
 Use an approved isolated environment. The default route needs Python only. Check optional imports and the FFmpeg executable without opening a device:

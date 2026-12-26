@@ -82,6 +82,38 @@ class Shared(unittest.TestCase):
             self.assertEqual(s.status()["starts"], 1)
             self.assertFalse(s.worker.process.is_alive())
 
+    def test_hot_or_stale(self):
+        from time import monotonic
+        from unittest.mock import patch
+
+        from lab_guard import Sample
+
+        slot = "0000:01:00.0"
+        for temp, age in [(65, 0), (30, 1)]:
+            with (
+                patch("shared_worker.resolve") as resolve,
+                Session(
+                    "gpu", approved=True, device=slot, seconds=3, target=stalled
+                ) as s,
+            ):
+                resolve.return_value.sample.return_value = Sample(
+                    slot, monotonic() - age, temp, 4 << 30
+                )
+                self.assertEqual(s.submit(Job("sum", b"a")).result(2), 97)
+                self.assertTrue(s.status()["failed"])
+                self.assertEqual(s.status()["starts"], 0)
+
+    def test_idle_and_policy(self):
+        with Session("pocl", approved=True, seconds=12) as s:
+            j = Job("sum", b"a")
+            for _ in range(3):
+                self.assertEqual(s.submit(j).result(10), 97)
+                sleep(0.12)
+            self.assertEqual(s.status()["starts"], 1)
+            self.assertEqual(s.status()["verified"], 2)
+            self.assertEqual(s.status()["last"]["reason"], "not-faster")
+            self.assertFalse(s.status()["failed"])
+
     def test_denied(self):
         for args in [
             {"backend": "gpu"},
