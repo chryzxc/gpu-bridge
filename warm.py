@@ -55,7 +55,11 @@ class Job:
             raise ValueError("unexpected patterns")
 
 
-def discover(kind, *args, **kwargs):
+def discover(kind, data, other=b"", keys=(), dims=()):
+    if kind == "auto":
+        if sum(map(bool, (other, keys, dims))) != 1:
+            raise ValueError("ambiguous operation")
+        kind = "diff" if other else "search" if keys else "resize"
     aliases = {
         "frame": "resize",
         "image": "resize",
@@ -63,7 +67,7 @@ def discover(kind, *args, **kwargs):
         "bytes": "sum",
         "text": "search",
     }
-    return Job(aliases.get(kind, kind), *args, **kwargs)
+    return Job(aliases.get(kind, kind), data, other, keys, dims)
 
 
 def native(j):

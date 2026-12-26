@@ -23,3 +23,25 @@ def assess(rows):
         "native_p95_ns": a[p],
         "routed_p95_ns": b[p],
     }
+
+
+def release_gate(sessions):
+    """Screen a single trusted case; never change routing or device access."""
+    if type(sessions) not in (tuple, list) or not 3 <= len(sessions) <= 100:
+        return False
+    seen = set()
+    for session in sessions:
+        if type(session) is not dict or session.get("safe") is not True:
+            return False
+        name = session.get("id")
+        if type(name) is not str or not name.strip() or name.strip() in seen:
+            return False
+        seen.add(name.strip())
+        for key in ("cold", "warm"):
+            rows = session.get(key)
+            if type(rows) not in (list, tuple) or not assess(rows)["eligible"]:
+                return False
+            for i, row in enumerate(rows):
+                if type(row.get("order")) is not int or row["order"] != i % 2:
+                    return False
+    return True

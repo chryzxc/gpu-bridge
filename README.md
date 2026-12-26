@@ -1,5 +1,23 @@
 # GPU Bridge
 
+### Submit work from an application
+
+In an approved isolated environment, send one JSON object per line to the native adapter. For example, this counts overlapping matches of `aa` in `aaa`:
+
+```sh
+printf '%s\n' '{"op":"auto","data":"616161","keys":["6161"]}' | python3 warm_io.py
+```
+
+The reply is `{"result": [2]}`. Use hex strings for bytes, `other` for a second packed RGBA image, `keys` for patterns or `dims` for `[width,height,new_width,new_height]`. Auto mode rejects ambiguous requests. Use explicit `sum`, `compress` or `decompress` for plain bytes. Binary responses use `hex`. The adapter accepts up to 256 lines per invocation. It never scans processes or starts a service.
+
+Python callers can share one `warm.Router` and submit `warm.Job` objects from different producers. The queue holds 16 jobs, raises `queue.Full` on overload and groups up to four submissions over four milliseconds. Read each future outside the worker thread. The router keeps the last 256 timings in `history`, not input contents. Close it with a context manager. Device resources expire after an idle interval. Backend faults disable further trials on that router. Use only trusted in-process CPU backends here; a thread cannot interrupt a stalled driver.
+
+`warm_io.screenshot` uses Pillow for single-frame PNGs. `warm_media.video` uses FFmpeg for trusted, short Matroska fixtures and returns silent lossless FFV1 at the requested frame rate. Codecs and zlib stay on CPU. Only pixel comparison, nearest-neighbor resizing, byte sums and multi-pattern search have OpenCL kernels. The hosted rehearsal installs Pillow and FFmpeg alongside the CPU OpenCL dependencies.
+
+For a separately approved disposable lab only, `warm_lab.run` accepts immutable groups of jobs and [explicit limits](docs/trial.md). It supervises one child across groups, checks identity and telemetry through shutdown, and rejects mismatches. An external watchdog is still mandatory. This is not the single-call local check. No device is enabled by default.
+
+Calibration compares backend time against native time by operation and size. It is a screening signal, not an end-to-end gain: verification repeats native work. `warm_report.release_gate` evaluates trusted, paired cold and warm measurements for one case across three independent sessions, alternating order. Supply full request wall times and process CPU times in nanoseconds; mark a session safe only after checking the [recovery criteria](docs/plan.md). This conservative screen requires more than 20% lower median latency, no p95 regression and lower CPU time. It neither authenticates evidence nor authorizes deployment.
+
 ### Scan application output
 
 In an isolated test environment, pipe a completed log into the CPU-only adapter:
