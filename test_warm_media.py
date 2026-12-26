@@ -8,8 +8,7 @@ from warm_report import assess
 
 class Extra(unittest.TestCase):
     def test_video(self):
-        if not shutil.which("ffmpeg"):
-            return
+        self.assertIsNotNone(shutil.which("ffmpeg"))
         import subprocess as sp
 
         raw = bytes(range(256)) * 8
