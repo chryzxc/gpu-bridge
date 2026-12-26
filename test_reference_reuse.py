@@ -57,6 +57,19 @@ class ReferenceReuse(unittest.TestCase):
                 self.assertNotIn("device_ns", f.receipt)
             self.assertFalse(router.policy.times)
 
+            # Cold startup suppresses every sample. On the second dispatch
+            # only the full baseline should train its own timing bucket.
+            warm = batch(job, partial, job)
+            router._process(warm)
+            self.assertEqual(sent, [job, job])
+            self.assertFalse(warm[0][1].receipt["cold"])
+            self.assertEqual(warm[1][1].receipt["reason"], "reused")
+            self.assertEqual(warm[2][1].receipt["reason"], "reused")
+            key = router.policy.key(job)
+            self.assertNotEqual(key, router.policy.key(partial))
+            self.assertEqual(set(router.policy.times), {key})
+            self.assertEqual(len(router.policy.times[key]), 1)
+
     def test_bad_search_length_does_not_cache_a_partial_count(self):
         first = Job("search", b"ab", keys=(b"a", b"b"))
         second = Job("search", first.data, keys=(b"a",))

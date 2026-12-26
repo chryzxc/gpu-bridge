@@ -17,6 +17,8 @@ Each encoded frame, including its newline, is limited to 4 MiB plus 4 KiB. `exch
 
 ## Request-specific routing
 
+Share a session only with clients that may learn when their inputs overlap. A `reused` receipt reveals that an earlier job in the group had identical inputs or, for a search, the same data and at least one matching pattern. Timing and aggregate statistics can also reveal reuse even without receipts. Use separate sessions when clients must not learn this about each other.
+
 Add `--receipt` to `send` for `logs`, `rgba` or `json` (or use `"receipt":true` in a socket job). For example:
 
 ```sh
