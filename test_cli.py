@@ -74,6 +74,36 @@ class CommandTests(unittest.TestCase):
                 'keys': [pattern.encode().hex() for pattern in patterns],
             })
 
+    def test_send_logs_option_terminator_preserves_literal_patterns(self):
+        with (
+            patch('sys.argv', [CLI, 'send', 'queue', 'logs', '--', '--receipt', '-x']),
+            patch('sys.stdin') as stdin,
+            patch('sys.stdout', new_callable=io.StringIO),
+            patch('shared.exchange', return_value={'result': [1, 1]}) as exchange,
+        ):
+            stdin.buffer.read.return_value = b'--receipt -x'
+            runpy.run_path(CLI, run_name='__main__')
+            exchange.assert_called_once_with('queue', {
+                'op': 'search', 'data': b'--receipt -x'.hex(),
+                'keys': [b'--receipt'.hex(), b'-x'.hex()],
+            })
+
+    def test_watch_reports_one_broker_error_and_exits_without_retry(self):
+        with (
+            patch('sys.argv', [CLI, 'send', 'queue', 'watch']),
+            patch('sys.stdout', new_callable=io.StringIO) as out,
+            patch('sys.stderr', new_callable=io.StringIO) as err,
+            patch('shared.exchange', return_value={'error': 'busy'}) as exchange,
+            patch('time.sleep') as sleep,
+        ):
+            with self.assertRaises(SystemExit) as error:
+                runpy.run_path(CLI, run_name='__main__')
+            self.assertEqual(error.exception.code, 1)
+            self.assertEqual(json.loads(out.getvalue()), {'error': 'busy'})
+            self.assertEqual(err.getvalue(), '')
+            exchange.assert_called_once_with('queue', {'status': True})
+            sleep.assert_not_called()
+
     def test_no_enable_switch(self):
         self.invoke('enable', code=2)
 

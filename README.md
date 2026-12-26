@@ -35,7 +35,7 @@ In an approved isolated CPU lab, add `--backend pocl --approved-lab` to `run` fo
 
 ### Submit work from an application
 
-Use UTF-8 JSON without a byte-order mark. `run`, `route`, `worker`, `send ... json`, the session socket and `warm_io.py` reject duplicate object fields and unquoted `NaN`, `Infinity` or `-Infinity`. Repeated entries in a pattern array are valid and keep their positions.
+Use UTF-8 JSON without a byte-order mark. `run`, `route`, `worker`, `send ... json`, the session socket and `warm_io.py` reject duplicate object fields and unquoted `NaN`, `Infinity` or `-Infinity`. Decimal and exponent tokens must decode to finite numbers. Repeated entries in a pattern array are valid and keep their positions.
 
 In an approved isolated environment, send one JSON object per line to the native adapter. For example, this counts overlapping matches of `aa` in `aaa`:
 

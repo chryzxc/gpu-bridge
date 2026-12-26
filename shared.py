@@ -10,10 +10,11 @@ from tempfile import TemporaryDirectory
 from threading import BoundedSemaphore
 from time import monotonic, perf_counter_ns
 
+from shared_protocol import MAX_SECONDS, checked_reply, submission
 from shared_worker import Worker, child
 from telemetry import _slot
 from warm import MAX, Router
-from warm_io import decode_request, parse_object
+from warm_io import decode_request
 
 
 class Session:
@@ -29,9 +30,9 @@ class Session:
         batch_wait_ms=0,
     ):
         if (
-            backend not in ("native", "pocl", "gpu")
+            type(backend) is not str or backend not in MAX_SECONDS
             or type(seconds) is not int
-            or not 1 <= seconds <= (4 if backend == "gpu" else 60)
+            or not 1 <= seconds <= MAX_SECONDS[backend]
         ):
             raise ValueError("backend or duration")
         if backend != "native" and approved is not True:
@@ -129,7 +130,12 @@ def receive(sock, *, end=None):
         if not block:
             break
         line.extend(block)
-        if b"\n" in block:
+        newline = block.find(b"\n")
+        if newline >= 0:
+            # A single recv can contain several lines. Never let the JSON
+            # decoder treat an earlier frame boundary as whitespace.
+            if newline != len(block) - 1:
+                raise ValueError("invalid frame")
             break
     if not line.endswith(b"\n") or len(line) > FRAME_LIMIT:
         raise ValueError("invalid frame")
@@ -138,6 +144,8 @@ def receive(sock, *, end=None):
 
 def exchange(path, request):
     start = perf_counter_ns()
+    if type(request) is not dict:
+        raise ValueError("expected object")
     frame = json.dumps(request, allow_nan=False).encode() + b"\n"
     if len(frame) > FRAME_LIMIT:
         raise ValueError("invalid frame")
@@ -150,7 +158,10 @@ def exchange(path, request):
         sock.sendall(frame)
         payload = receive(sock, end=end)
     received = perf_counter_ns()
-    reply = decode_request(payload)
+    try:
+        reply = checked_reply(frame, payload)
+    except RecursionError as exc:
+        raise ValueError("excessive reply nesting") from exc
     decoded = perf_counter_ns()
     # Only this side observes the round trip. Never attribute the difference
     # from server total to transport alone, or use it as a CPU savings claim.
@@ -161,15 +172,6 @@ def exchange(path, request):
             client_decode_ns=decoded - received,
         )
     return reply
-
-
-def submission(obj):
-    fields = obj.copy()
-    receipt = fields.pop("receipt", False)
-    if type(receipt) is not bool:
-        raise ValueError("expected boolean receipt")
-    job, source = parse_object(fields)
-    return job, source, receipt
 
 
 def handle(conn, session, slots):
@@ -241,7 +243,7 @@ def serve(session):
 
 def register(commands):
     s = commands.add_parser("session", allow_abbrev=False)
-    s.add_argument("--backend", choices=["native", "pocl", "gpu"], default="native")
+    s.add_argument("--backend", choices=tuple(MAX_SECONDS), default="native")
     s.add_argument("--seconds", type=int, default=30)
     s.add_argument(
         "--batch-wait-ms", type=int, choices=range(5), default=0,
@@ -287,6 +289,8 @@ def dispatch(args, parser):
             for _ in range(60):
                 row = exchange(args.path, {"status": True})
                 print(json.dumps(row), flush=True)
+                if "error" in row:
+                    parser.exit(1)
                 if row["remaining_s"] <= 1:
                     return
                 sleep(1)

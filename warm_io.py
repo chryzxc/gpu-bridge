@@ -2,6 +2,7 @@
 
 import io
 import json
+import math
 import sys
 from itertools import islice
 
@@ -60,12 +61,23 @@ def _reject_constant(_value):
     raise ValueError("invalid JSON number")
 
 
+def _finite_float(token):
+    # A syntactically valid exponent can still decode to infinity.
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError("JSON number out of range")
+    return value
+
+
 def decode_request(line):
     # The wire format is UTF-8. Passing bytes straight to json.loads also
     # accepts UTF-16/32, whose framing does not match byte-delimited pipes.
     if isinstance(line, (bytes, bytearray)):
         line = line.decode("utf-8")
-    obj = json.loads(line, object_pairs_hook=_unique_fields, parse_constant=_reject_constant)
+    obj = json.loads(
+        line, object_pairs_hook=_unique_fields, parse_constant=_reject_constant,
+        parse_float=_finite_float,
+    )
     if type(obj) is not dict:
         raise ValueError("expected object")
     return obj

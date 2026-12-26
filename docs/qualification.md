@@ -33,6 +33,6 @@ Every session must pass **both** phases independently. Each phase needs:
 
 Exit 0 means the offline screen passed. Exit 1 means the evidence did not qualify. Both return JSON with `eligible`, `reasons` and `sessions` in input order, without labels or raw observations. Inspect each failing phase for `median`, `p95`, `cpu-time`, `paired-wins`, or `order-bias` (insufficient wins in at least one order, not a diagnosis of the cause). `speedup` is the ratio of wall-time medians and `cpu_saved` is the fraction of baseline CPU time avoided. Only the decision uses exact integer comparisons; displayed ratios may round.
 
-Exit 2 means the CLI could not read the report. Check the size limit, JSON syntax, duplicate keys and top-level field. Unquoted `NaN`, `Infinity` and `-Infinity` are not valid JSON. The CLI prints no report on this path.
+Exit 2 means the CLI could not read the report. Check the size limit, JSON syntax, duplicate keys and top-level field. Unquoted `NaN`, `Infinity` and `-Infinity` are not valid JSON. The reader also rejects exponents such as `1e999` that overflow to infinity. The CLI prints no report on this path.
 
 A pass is a reason to review the original evidence, not permission to bypass verification, extend a session, install a service or enable a route.

@@ -11,11 +11,21 @@ printf '%s\n' '{"op":"sum","data":"0102"}' | ./gpu-bridge send "$Q" json
 ./gpu-bridge send "$Q" stop
 ```
 
-Only `logs` accepts positional patterns: provide 1–16, each 1–32 bytes after UTF-8 encoding. Invalid patterns or extra arguments such as `stop extra` cause exit 2 before the client reads stdin or contacts the session.
+Use `logs -- --receipt -x` to search for flags as literal strings. Only `logs` accepts positional patterns: provide 1–16, each 1–32 bytes after UTF-8 encoding. Invalid patterns or extra arguments such as `stop extra` cause exit 2 before the client reads stdin or contacts the session.
 
 The first command counts overlapping UTF-8 patterns in up to 1 MiB of bytes. The second compares two concatenated equal-length raw RGBA frames (up to 1 MiB each), not PNG files. The third takes one `run` job. A successful request returns `result` or binary `hex`. A nonzero exit is not a valid result. Programs can also call `shared.exchange(path, request)` directly or send one newline-terminated JSON object per Unix stream connection. Status and stop use `{"status":true}` and `{"stop":true}`.
 
-Requests and replies must be UTF-8 JSON objects without a byte-order mark. The broker rejects duplicate keys and unquoted `NaN`, `Infinity` or `-Infinity` in requests. `exchange` checks replies by the same rules, including nested receipts. If the reply fails these checks, `exchange` raises `ValueError`. That does not mean the request was never processed.
+Requests and replies must be UTF-8 JSON objects without a byte-order mark. The broker rejects duplicate keys and unquoted `NaN`, `Infinity` or `-Infinity` in requests. `exchange` checks replies by the same rules, including nested receipts. Numeric tokens that overflow to infinity are also rejected.
+
+`exchange` checks each success against the request it sent. A stop needs `{"stopping":true}`. Status needs a known backend and a remaining time in the session range. For jobs, the client checks the result type and bounds, including one count per search pattern or the exact resized byte length. It requires a matching receipt only when requested, checks its operation, input length, routing and timing fields, and adds client timings locally. Repeated patterns must have equal counts. A zero difference must agree with frame equality, and an identity resize must return the original bytes.
+
+The client rejects receipts that claim a candidate attempt for a shortcut, qualification on cold startup, or a GPU batch that cannot fit even the initial byte allowance. It counts the job's full logical size and at least one byte per peer. It cannot see the other jobs or reconstruct the actual remaining budget. These checks cannot authenticate a broker or prove general result correctness.
+
+When a status reply includes accounting fields, the client checks them for consistency. Operation and reason counts must agree with the reported history size. Verified and fallback counts must fit the eligible operations and match the reasons when supplied. An empty history has no p95, and `cpu_saved_ns` must be null. GPU allowance must stay within both caps and account for at least one byte per charged group. A debit can precede completion or survive a failed send, so the client does not infer remaining allowance from completed jobs. Missing optional metrics are not evidence of zero activity, and live telemetry is not independently verified.
+
+A broker error is a single `error` string. `send` (including `watch`) prints it once and exits 1 without retrying. A malformed or mismatched reply raises `ValueError` in `exchange` and makes `send` exit 2. Neither a missing nor an invalid reply proves the request was never processed.
+
+Use one line per connection, with a single final newline. The reader rejects any bytes already buffered after the first newline. It does not wait for EOF to check for later writes.
 
 Each encoded frame, including its newline, is limited to 4 MiB plus 4 KiB. `exchange` shares one 12-second socket budget across connect, send and reply reads. Encoding and decoding are outside that deadline. The server allows one second to read a request, up to 11 seconds to wait for its job and a separate second to send a reply. A client timeout does not prove the job never started. A server wait timeout cancels queued work or requests a session stop if the job is still running. A worker exit observed before the GPU debit blocks the send; one detected with a buffered reply invalidates the reply without a refund. These checks cannot predict a later exit.
 
@@ -40,7 +50,7 @@ The usual `result` or `hex` stays at the top level. The optional `receipt` descr
 | `queue_ns`, `cpu_ns`, `total_ns` | Time before native work, native wall time, and overall server time since submission. Socket transport is excluded. |
 | `batch`, `cold`, `device_ns` | Verified jobs only: candidate batch size, engine startup flag and candidate time for the **whole** batch. Do not add it across peers. |
 
-`send` and `shared.exchange()` add `client_ns` from encoding the request through decoding the response, including the connection, server work and socket close. `client_encode_ns` and `client_decode_ns` measure the JSON framing and parsing portions of that interval. The server cannot supply these fields to raw socket clients or in `status`. The difference between `client_ns` and `total_ns` includes work on **both** sides of the socket, not just transfer time. It excludes CLI startup, preparing the inputs (including hex conversion) and printing the answer. Compare the full application against a separate native baseline before claiming savings.
+`send` and `shared.exchange()` add `client_ns` from encoding the request through decoding the response, including the connection, server work and socket close. `client_encode_ns` and `client_decode_ns` measure framing and decoding, respectively. Decoding includes validating the response against the original wire request, including another parse of its input buffers. The server cannot supply these fields to raw socket clients or in `status`. The difference between `client_ns` and `total_ns` includes work on **both** sides of the socket, not just transfer time. It excludes CLI startup, preparing the inputs (including hex conversion) and printing the answer. Compare the full application against a separate native baseline before claiming savings.
 
 ## Admission and limits
 

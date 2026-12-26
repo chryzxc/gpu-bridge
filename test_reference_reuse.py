@@ -60,7 +60,21 @@ class ReferenceReuse(unittest.TestCase):
             # Cold startup suppresses every sample. On the second dispatch
             # only the full baseline should train its own timing bucket.
             warm = batch(job, partial, job)
-            router._process(warm)
+            clock = perf_counter_ns()
+
+            def tick():
+                nonlocal clock
+                clock += 1
+                return clock
+
+            def timed_native(query):
+                nonlocal clock
+                # A reused peer in the same bucket is faster than the full scan.
+                clock += 100 if query == job else 10
+                return native(query)
+
+            with patch("warm.perf_counter_ns", tick), patch("warm.native", timed_native):
+                router._process(warm)
             self.assertEqual(sent, [job, job])
             self.assertFalse(warm[0][1].receipt["cold"])
             self.assertEqual(warm[1][1].receipt["reason"], "reused")
@@ -68,7 +82,11 @@ class ReferenceReuse(unittest.TestCase):
             key = router.policy.key(job)
             self.assertNotEqual(key, router.policy.key(partial))
             self.assertEqual(set(router.policy.times), {key})
-            self.assertEqual(len(router.policy.times[key]), 1)
+            full = warm[0][1].receipt
+            self.assertLess(warm[2][1].receipt["cpu_ns"], full["cpu_ns"])
+            self.assertEqual(
+                list(router.policy.times[key]), [(full["cpu_ns"], full["device_ns"])]
+            )
 
     def test_bad_search_length_does_not_cache_a_partial_count(self):
         first = Job("search", b"ab", keys=(b"a", b"b"))

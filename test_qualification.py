@@ -54,6 +54,7 @@ class Qualification(unittest.TestCase):
 
     def test_nonstandard_numbers_are_framing_errors_not_failed_evidence(self):
         for data in (b'{"sessions":NaN}', b'{"sessions":[Infinity]}',
+                     b'{"sessions":[{"cold":[{"total_ns":-1e999}]}]}',
                      b'{"sessions":[{"cold":[{"total_ns":-Infinity}]}]}'):
             with self.subTest(data=data):
                 self.cli(data, 2)

@@ -12,6 +12,8 @@ from rgba import _count
 
 MAX = 1 << 20
 OPS = ("diff", "resize", "sum", "search")
+ALL_OPS = OPS + ("compress", "decompress")
+HISTORY_LIMIT = 256
 
 
 @dataclass(frozen=True)
@@ -25,7 +27,7 @@ class Job:
     def __post_init__(self):
         if (
             type(self.op) is not str
-            or self.op not in OPS + ("compress", "decompress")
+            or self.op not in ALL_OPS
             or type(self.data) is not bytes
             or not 0
             < len(self.data)
@@ -80,6 +82,15 @@ def discover(kind, data, other=b"", keys=(), dims=()):
         "text": "search",
     }
     return Job(aliases.get(kind, kind), data, other, keys, dims)
+
+
+def is_shortcut(job, result=None):
+    """Known answers bypass candidate dispatch, not admission checks."""
+    if job.op == "diff":
+        return job.data == job.other if result is None else result == 0
+    if job.op == "resize":
+        return job.dims[:2] == job.dims[2:]
+    return job.op == "search" and all(len(k) > len(job.data) for k in job.keys)
 
 
 def native(j):
@@ -252,7 +263,7 @@ class Router:
             raise ValueError("idle")
         self.factory, self.calibrate, self.idle = factory, calibrate, idle
         self.policy = Policy()
-        self.history = deque(maxlen=256)
+        self.history = deque(maxlen=HISTORY_LIMIT)
         self.q, self.lock = Queue(16), Lock()
         self.closed = self.failed = False
         self.engine = None
@@ -358,11 +369,7 @@ class Router:
                 self._release()
                 return "fault"
         # Known answers neither consume a dispatch nor train a timing bucket.
-        if (
-            (j.op == "diff" and (j.data == j.other if result is None else result == 0))
-            or (j.op == "resize" and j.dims[:2] == j.dims[2:])
-            or (j.op == "search" and all(len(key) > len(j.data) for key in j.keys))
-        ):
+        if is_shortcut(j, result):
             return "shortcut"
         if self.policy.use(j):
             return "qualified"

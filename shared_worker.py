@@ -45,9 +45,11 @@ def child(pipe, backend, slot):
 class GPUAllowance:
     """One dispatch writer; snapshots are also read by status clients."""
 
+    GROUP_LIMIT = 16
+
     def __init__(self):
         self._bytes = MAX
-        self._groups = 16
+        self._groups = self.GROUP_LIMIT
         self._lock = Lock()
 
     def remaining(self):
