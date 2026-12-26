@@ -3,6 +3,7 @@ import json
 import os
 import subprocess
 import unittest
+import sys
 from pathlib import Path
 
 
@@ -23,6 +24,14 @@ class SearchScreen(unittest.TestCase):
                 self.assertGreater(result[mode]['median_ms'], 0)
                 self.assertGreaterEqual(result[mode]['p95_ms'], result[mode]['median_ms'])
         print('NODE_SCREEN', json.dumps(cases), flush=True)
+        fixture = subprocess.check_output(['node', 'once.cjs'], timeout=3)
+        output = subprocess.check_output([sys.executable, '-B', 'once.py'],
+                                         input=fixture, timeout=15)
+        result = json.loads(output)
+        self.assertEqual(result['backend'], 'pocl-cpu')
+        self.assertEqual(result['status'], 'verified')
+        self.assertEqual(result['counts'], [128, 256, 0])
+        print('ONESHOT', json.dumps(result), flush=True)
         metrics = trial()  # trial rejects mismatched batch outputs.
         self.assertEqual(set(metrics), {'native', 'cold', 'warm'})
         for row in metrics.values():
