@@ -2,6 +2,9 @@
 import json
 import os
 import subprocess
+from math import isfinite
+from statistics import median
+from time import perf_counter
 import tempfile
 import unittest
 import sys
@@ -9,6 +12,50 @@ from pathlib import Path
 
 
 class SearchScreen(unittest.TestCase):
+    @unittest.skipUnless(os.getenv('BRIDGE_SCREEN_HOST') == 'github-hosted' and
+                         os.getenv('OCL_ICD_VENDORS') == '/etc/OpenCL/vendors/pocl.icd',
+                         'hosted CPU runner only')
+    def test_session_screen(self):
+        from shared import exchange
+        root = Path(__file__).resolve().parent
+        started = perf_counter()
+        with subprocess.Popen(
+            [sys.executable, '-B', 'gpu-bridge', 'session', '--backend', 'native',
+             '--seconds', '50'], cwd=root, stdout=subprocess.PIPE, text=True,
+        ) as session:
+            path = json.loads(session.stdout.readline())['socket']
+            startup_ms = (perf_counter() - started) * 1000
+            try:
+                raw = subprocess.check_output(
+                    ['node', 'session_screen.cjs', path], cwd=root, timeout=40)
+                status = exchange(path, {'status': True})
+                self.assertEqual(status['backend'], 'native')
+                self.assertEqual(status['operations'], {'search': 3 * (30 + 1)})
+                self.assertFalse(status['failed'])
+                self.assertEqual(status['fallbacks'], 0)
+                self.assertEqual(status['launches'], 0)
+            finally:
+                self.assertEqual(exchange(path, {'stop': True}), {'stopping': True})
+        self.assertEqual(session.returncode, 0)
+        cases = json.loads(raw)
+        self.assertEqual([case['bytes'] for case in cases], [65536, 262144, 1048576])
+        for case in cases:
+            rows = case['rounds']
+            self.assertEqual(len(rows), 30)
+            for row in rows:
+                self.assertEqual(set(row), {'node', 'session', 'cli'})
+                self.assertTrue(all(isfinite(ms) and ms > 0 for ms in row.values()))
+            report = {'bytes': case['bytes'], 'rounds': len(rows)}
+            for mode in ('node', 'session', 'cli'):
+                times = sorted(row[mode] for row in rows)
+                report[mode] = {'median_ms': median(times), 'p95_ms': times[28]}
+            for other in ('node', 'cli'):
+                report['session_faster_than_' + other] = sum(
+                    row['session'] < row[other] for row in rows)
+            print('SESSION_SCREEN', json.dumps(report), flush=True)
+        print('SESSION_SETUP', json.dumps({'startup_ms': startup_ms,
+                                           'searches': status['completed']}), flush=True)
+
     @unittest.skipUnless(os.getenv('BRIDGE_SCREEN_HOST') == 'github-hosted',
                          'hosted CPU runner only')
     def test_build_report(self):

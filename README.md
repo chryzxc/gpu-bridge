@@ -158,6 +158,21 @@ start, stop or select a backend, or grant permission to use a GPU.
 
 The manual CPU workflow also requires Node.js 18+ and runs `screen_test.py` on the hosted runner. `screen.cjs` compares in-process Node search against one new CLI process per job, including serialization and startup. It alternates order across 30 pairs per synthetic fixture (logs, source, overlapping matches), checking each against known counts. `NODE_SCREEN` reports median and nearest-rank p95 in milliseconds. The separate `CPU_OPENCL_SCREEN` compares native, fresh upload and resident search on a different corpus using PoCL on CPU. See [measurement scope](docs/trial.md). Neither comparison qualifies hardware or changes routing.
 
+`SESSION_SCREEN` compares the same synthetic 64 KiB, 256 KiB and 1 MiB build
+logs in Node, through one persistent native CPU session and through a fresh
+native `gpu-bridge run` process per search. Each KiB has one `ERROR`, two
+`WARN` and three `retry` matches. Each size gets one warm-up round and 30
+measured rounds, cycling through all six execution orders. A wrong count,
+unexpected route or session fallback fails the screen.
+
+Times cover each call from a ready Node Buffer through the decoded result,
+including serialization and IPC where applicable. The CLI includes process
+startup and exit; the session opens a new socket per search. `SESSION_SETUP`
+reports the session's one-time launch to socket readiness separately. The
+screen reports medians, nearest-rank p95 and paired wins, not build time.
+The two bridge paths also differ in transport, so their difference does not
+isolate startup cost. No GPU is used or qualified by this comparison.
+
 ### Fixed application smoke check
 
 On the approved hosted CPU runner, `node once.cjs | python3 -B once.py` sends synthetic log lines to a single PoCL search. It requires verified counts `[128, 256, 0]` for `ERROR`, `retry`, and `timeout`. No agent or application logs are needed. `seconds` includes verification, not Node or Python startup.
