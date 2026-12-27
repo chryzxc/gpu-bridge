@@ -13,7 +13,7 @@ from time import monotonic, perf_counter_ns
 from shared_protocol import MAX_SECONDS, checked_reply, p95_index, submission
 from shared_worker import Worker, child
 from telemetry import _slot
-from warm import MAX, Router
+from warm import MAX, Job, Router
 from warm_io import decode_request
 
 
@@ -127,16 +127,42 @@ def _remaining(end):
     return seconds
 
 
-def receive(sock, *, end=None):
+def _binary_search(raw):
+    if len(raw) < 9 or raw[:4] != b"\0GB1" or not 1 <= raw[8] <= 16:
+        raise ValueError("invalid search header")
+    length = int.from_bytes(raw[4:8], "big")
+    pos = 9
+    keys = []
+    for _ in range(raw[8]):
+        if pos >= len(raw) or not 1 <= raw[pos] <= 32:
+            raise ValueError("invalid literal length")
+        stop = pos + 1 + raw[pos]
+        keys.append(bytes(raw[pos + 1:stop]))
+        pos = stop
+    if not 1 <= length <= MAX or len(raw) != pos + length:
+        raise ValueError("invalid search length")
+    return Job("search", bytes(memoryview(raw)[pos:]), keys=tuple(keys))
+
+
+def receive(sock, *, end=None, binary=False):
     if end is None:
         end = monotonic() + sock.gettimeout()
     line = bytearray()
-    while len(line) <= FRAME_LIMIT:
+    limit = FRAME_LIMIT
+    raw = False
+    while len(line) <= limit:
         sock.settimeout(_remaining(end))
-        block = sock.recv(min(65536, FRAME_LIMIT + 1 - len(line)))
+        block = sock.recv(min(65536, limit + 1 - len(line)))
         if not block:
+            if raw:
+                return _binary_search(line)
             break
+        if binary and not line and block.startswith(b"\0"):
+            raw = True
+            limit = MAX + 9 + 16 * 33
         line.extend(block)
+        if raw:
+            continue
         newline = block.find(b"\n")
         if newline >= 0:
             # A single recv can contain several lines. Never let the JSON
@@ -144,7 +170,7 @@ def receive(sock, *, end=None):
             if newline != len(block) - 1:
                 raise ValueError("invalid frame")
             break
-    if not line.endswith(b"\n") or len(line) > FRAME_LIMIT:
+    if raw or not line.endswith(b"\n") or len(line) > limit:
         raise ValueError("invalid frame")
     return line
 
@@ -186,14 +212,22 @@ def handle(conn, session, slots):
         with conn:
             conn.settimeout(1)
             try:
-                obj = decode_request(receive(conn))
+                frame = receive(conn, binary=True)
+                if isinstance(frame, Job):
+                    obj = {}
+                else:
+                    obj = decode_request(frame)
+                    frame = None
                 if len(obj) == 1 and obj.get("status") is True:
                     reply = session.status()
                 elif len(obj) == 1 and obj.get("stop") is True:
                     session.cancel()
                     reply = {"stopping": True}
                 else:
-                    job, source, receipt = submission(obj)
+                    if frame is not None:
+                        job, source, receipt = frame, "node-build", False
+                    else:
+                        job, source, receipt = submission(obj)
                     future = session.submit(job, source)
                     try:
                         result = future.result(timeout=11)

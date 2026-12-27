@@ -3,7 +3,7 @@
 const assert = require('node:assert/strict');
 const net = require('node:net');
 const {once} = require('node:events');
-const {createLogScanner} = require('./build-log.cjs');
+const {createLogScanner, createBinaryLogScanner} = require('./build-log.cjs');
 
 async function main(path) {
   const scan = createLogScanner(path);
@@ -27,9 +27,21 @@ async function main(path) {
   assert.deepEqual(await pending, {via: 'session', counts: [2, 1, 2]});
   assert.deepEqual(await scan(log), {via: 'session', counts: [1, 1, 2]});
 
+  const binary = createBinaryLogScanner(path);
+  assert.equal((await binary(small)).via, 'node');
+  const large = Buffer.alloc(1048576, 32);
+  large[0] = 255;
+  large.write('aaacafé\0\n', 1);
+  const raw = binary(large, ['aa', 'café', '\0\n', 'aa']);
+  large.fill(32);
+  assert.deepEqual(await raw, {via: 'session', counts: [2, 1, 1, 2]});
+
   // A partial frame, conflicting duplicates, impossible count or extra
   // response must not replace the local answer. Use synthetic bytes only.
   const badPath = path + '-fixture';
+  const offline = createBinaryLogScanner(badPath);
+  assert.deepEqual(await offline(log), {via: 'fallback', counts: [1, 1, 2]});
+  assert.equal((await offline(log)).via, 'node');
   const missing = createLogScanner(badPath);
   assert.deepEqual(await missing(log), {via: 'fallback', counts: [1, 1, 2]});
   const replies = ['{"error":"busy"}\n', ' '.repeat(257), null,

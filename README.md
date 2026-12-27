@@ -141,7 +141,10 @@ Local counting runs synchronously, even though `scan` returns a Promise.
 To opt in, use `createLogScanner(path)` with the absolute Unix socket path of
 an existing [trusted same-user session](docs/shared.md) from the lab supervisor.
 Never take the path from a build or send private logs. This sends the entire
-log and patterns as hex. Start with a native session; the scanner does not
+log and patterns as hex. With a matching broker, use the separate export
+`createBinaryLogScanner(path)` to send the same snapshot and literals as
+raw bytes instead. This avoids hex expansion on the socket, not the snapshot
+or CPU verification. It does not retry in JSON or guarantee a speedup. Start with a native session; the scanner does not
 start, stop or select a backend, or grant permission to use a GPU.
 
 * `node`: local by default, below 64 KiB, while another submission is outstanding

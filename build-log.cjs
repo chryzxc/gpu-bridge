@@ -55,8 +55,16 @@ function decode(frame, bytes, keys) {
   return line === spaced || line === compact ? counts : null;
 }
 
-function exchange(path, data, keys) {
-  const frame = JSON.stringify({op: 'search', source: 'node-build', data: data.toString('hex'),
+function header(bytes, keys) {
+  const prefix = Buffer.alloc(9);
+  prefix.write('\0GB1');
+  prefix.writeUInt32BE(bytes, 4);
+  prefix[8] = keys.length;
+  return Buffer.concat([prefix, ...keys.flatMap(key => [Buffer.from([key.length]), key])]);
+}
+
+function exchange(path, data, keys, binary) {
+  const frame = binary ? header(data.length, keys) : JSON.stringify({op: 'search', source: 'node-build', data: data.toString('hex'),
                                 keys: keys.map(key => key.toString('hex'))}) + '\n';
   return new Promise(resolve => {
     const socket = new net.Socket();
@@ -81,6 +89,7 @@ function exchange(path, data, keys) {
       socket.connect({path}, () => {
         if (performance.now() >= end) return finish();
         socket.write(frame);
+        if (binary) socket.end(data); // Half-close; keep reading the JSON reply.
       });
     } catch { finish(); }
   });
@@ -88,7 +97,7 @@ function exchange(path, data, keys) {
 
 // Supply only a trusted, supervisor-provided session path. Never read it
 // from build output. One scanner admits one concurrent submission, no queue.
-function createLogScanner(path) {
+function scanner(path, binary) {
   if (path !== undefined && (typeof path !== 'string' || !path.startsWith('/') ||
       path.includes('\0') || Buffer.byteLength(path) > 107 || Buffer.from(path).toString() !== path)) {
     throw new TypeError('expected a trusted absolute Linux session path');
@@ -104,7 +113,7 @@ function createLogScanner(path) {
     const snapshot = Buffer.from(data);
     busy = true;
     try {
-      const counts = await exchange(path, snapshot, keys);
+      const counts = await exchange(path, snapshot, keys, binary);
       if (counts) return {via: 'session', counts};
       enabled = false;
       return {via: 'fallback', counts: native(snapshot, keys)};
@@ -114,4 +123,7 @@ function createLogScanner(path) {
   };
 }
 
-module.exports = {createLogScanner};
+function createLogScanner(path) { return scanner(path, false); }
+function createBinaryLogScanner(path) { return scanner(path, true); }
+
+module.exports = {createLogScanner, createBinaryLogScanner};

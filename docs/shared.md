@@ -15,7 +15,17 @@ Use `logs -- --receipt -x` to search for flags as literal strings. Only `logs` a
 
 The first command counts overlapping UTF-8 patterns in up to 1 MiB of bytes. The second compares two concatenated equal-length raw RGBA frames (up to 1 MiB each), not PNG files. The third takes one `run` job. A successful request returns `result` or binary `hex`. A nonzero exit is not a valid result. Programs can also call `shared.exchange(path, request)` directly or send one newline-terminated JSON object per Unix stream connection. Status and stop use `{"status":true}` and `{"stop":true}`.
 
-Requests and replies must be UTF-8 JSON objects without a byte-order mark. The broker rejects duplicate keys and unquoted `NaN`, `Infinity` or `-Infinity` in requests. `exchange` checks replies by the same rules, including nested receipts. Numeric tokens that overflow to infinity are also rejected.
+**Optional binary search requests.** `createBinaryLogScanner(path)` uses
+one stream per request. Send `00 47 42 31` (hex), the unsigned four-byte
+big-endian log length (1 byte to 1 MiB), a one-byte literal count (1–16),
+then each literal as a one-byte length (1–32) and that many raw bytes.
+Append the exact log bytes and close the write half. EOF is mandatory within
+the same one-second read budget. Newlines are data. Only search is allowed,
+with source `node-build`, no controls or receipts and the usual JSON reply.
+The same queue, limits and routing apply. Older brokers can reject this
+format; the scanner falls back locally and disables further submissions.
+
+Except for binary search requests, requests and replies must be UTF-8 JSON objects without a byte-order mark. The broker rejects duplicate keys and unquoted `NaN`, `Infinity` or `-Infinity` in requests. `exchange` checks replies by the same rules, including nested receipts. Numeric tokens that overflow to infinity are also rejected.
 
 `exchange` checks each success against the request it sent. A stop needs `{"stopping":true}`. Status needs a known backend and a remaining time in the session range. For jobs, the client checks the result type and bounds, including one count per search pattern or the exact resized byte length. It requires a matching receipt only when requested, checks its operation, input length, routing and timing fields, and adds client timings locally. Repeated patterns must have equal counts. A zero difference must agree with frame equality, and an identity resize must return the original bytes.
 
@@ -51,7 +61,7 @@ A broker error is a single `error` string. `send` (including `watch`) prints it 
 
 Use one line per connection, with a single final newline. The reader rejects any bytes already buffered after the first newline. It does not wait for EOF to check for later writes.
 
-Each encoded frame, including its newline, is limited to 4 MiB plus 4 KiB. `exchange` shares one 12-second socket budget across connect, send and reply reads. Encoding and decoding are outside that deadline. The server allows one second to read a request, up to 11 seconds to wait for its job and a separate second to send a reply. A client timeout does not prove the job never started. A server wait timeout cancels queued work or requests a session stop if the job is still running. A worker exit observed before the GPU debit blocks the send; one detected with a buffered reply invalidates the reply without a refund. These checks cannot predict a later exit.
+Each JSON frame, including its newline, is limited to 4 MiB plus 4 KiB. `exchange` shares one 12-second socket budget across connect, send and reply reads. Encoding and decoding are outside that deadline. The server allows one second to read a request, up to 11 seconds to wait for its job and a separate second to send a reply. A client timeout does not prove the job never started. A server wait timeout cancels queued work or requests a session stop if the job is still running. A worker exit observed before the GPU debit blocks the send; one detected with a buffered reply invalidates the reply without a refund. These checks cannot predict a later exit.
 
 ## Request-specific routing
 
