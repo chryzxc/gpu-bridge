@@ -87,6 +87,44 @@ printf '%s\n' '{"text":"ababa","patterns":["aba","ba"]}' | ./gpu-bridge route
 
 `route` consumes one line (64 KiB including newline), returns counts in order, `status`, `reason`, `seconds` and `saved_ms`. The example returns `[2,2]`. The standalone CLI never authorizes hardware. Bad requests exit 2; search failures exit 1. `hotspots` ranks visible Linux processes each second by short name, reporting 100% per occupied logical CPU. Names can collide or be sensitive. No command arguments, environment, process memory or files from other applications are inspected. Short tasks can be missed. A busy process alone has **unknown** eligibility; the application must supply a supported operation. Neither command redirects running programs.
 
+### Node.js build logs
+
+In an approved isolated environment, use the CommonJS adapter with a completed
+build log. It needs only Node.js 18+ on Linux. Reuse one scanner across builds:
+
+```js
+const {createLogScanner} = require('./build-log.cjs');
+const scan = createLogScanner(); // no socket or subprocess
+async function summarize(output) {
+  const {counts: [errors, warnings, retries], via} = await scan(output);
+  return {errors, warnings, retries, via};
+}
+// Example: await summarize(Buffer.from('WARN retry\nERROR retry\n'))
+// {errors: 1, warnings: 1, retries: 2, via: 'node'}
+```
+
+Pass a Buffer (1 byte to 1 MiB), optionally followed by 1–16 UTF-8 strings
+(1–32 bytes each). The defaults are `ERROR`, `WARN`, `retry`. Counts include
+overlaps and preserve duplicate positions. These are case-sensitive byte matches,
+not line counts or a build verdict. Invalid inputs reject rather than truncate.
+Local counting runs synchronously, even though `scan` returns a Promise.
+
+To opt in, use `createLogScanner(path)` with the absolute Unix socket path of
+an existing [trusted same-user session](docs/shared.md) from the lab supervisor.
+Never take the path from a build or send private logs. This sends the entire
+log and patterns as hex. Start with a native session; the scanner does not
+start, stop or select a backend, or grant permission to use a GPU.
+
+* `node`: local by default, below 64 KiB, while another submission is outstanding
+  on this scanner, or after a session error. The size cutoff is not a measured win.
+* `session`: one connection per submission, without launching the CLI. The client
+  checks count shape, bounds and duplicate agreement, not general correctness.
+  This says nothing about the device used or whether the search ran faster.
+* `fallback`: a failed connection, busy/error reply, invalid frame or socket
+  timeout disables the session for this scanner. It counts the saved bytes in
+  Node without retrying. The one-second socket budget is cooperative, excludes
+  encoding and local work, and cannot cancel a job already accepted by the broker.
+
 ### Hosted search comparison
 
 The manual CPU workflow also requires Node.js 18+ and runs `screen_test.py` on the hosted runner. `screen.cjs` compares in-process Node search against one new CLI process per job, including serialization and startup. It alternates order across 30 pairs per synthetic fixture (logs, source, overlapping matches), checking each against known counts. `NODE_SCREEN` reports median and nearest-rank p95 in milliseconds. The separate `CPU_OPENCL_SCREEN` compares native, fresh upload and resident search on a different corpus using PoCL on CPU. See [measurement scope](docs/trial.md). Neither comparison qualifies hardware or changes routing.
