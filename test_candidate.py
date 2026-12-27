@@ -143,6 +143,42 @@ class Candidate(unittest.TestCase):
         result = execute(b'aaa', (b'aa',), trial_mode=True, worker=exit_after_result)
         self.assertEqual(result, ([2], 'retry'))
 
+    def test_multi_block_readback(self):
+        device = PoCL()
+        engine = Batch(device, block=4096, budget=32768)
+        self.addCleanup(engine.clear, strict=True)
+        # Two full blocks and a one-byte tail. Include crossing matches,
+        # overlaps, duplicates and lanes with no work on the last block.
+        data = b'a' * 8193
+        keys = (b'a', b'aa', b'a' * 32, b'b', b'aa')
+        expected = [8193, 8192, 8162, 0, 8192]
+        with patch.object(device.cl, 'enqueue_copy', wraps=device.cl.enqueue_copy) as copy:
+            self.assertEqual(engine.many(data, keys), expected)
+            self.assertEqual(engine.launches, 3)
+            self.assertEqual(copy.call_count, 1)
+            self.assertEqual(engine.transfers, engine.uploads + 2)
+            uploads, moved = engine.uploads, engine.moved
+            self.assertEqual(engine.many(data, keys[::-1]), expected[::-1])
+            self.assertEqual(engine.uploads, uploads)
+            self.assertEqual(engine.moved - moved, len(keys) * (33 + 3 * 128 * 4))
+            self.assertEqual(copy.call_count, 2)
+            self.assertEqual(engine.many(b'', keys), [0] * len(keys))
+            self.assertEqual(copy.call_count, 2)
+        self.assertLessEqual(engine.peak, engine.budget)
+
+    def test_partial_readback_and_single_row_budget(self):
+        device = PoCL()
+        for budget, sizes in ((32768, [4, 1]), (4700, [1] * 5)):
+            with self.subTest(budget=budget):
+                engine = Batch(device, block=4096, budget=budget)
+                self.addCleanup(engine.clear, strict=True)
+                with patch.object(device.cl, 'enqueue_copy', wraps=device.cl.enqueue_copy) as copy:
+                    self.assertEqual(engine.many(b'x' * 16385, (b'xx',)), [16384])
+                    self.assertEqual([c.args[1].nbytes for c in copy.call_args_list],
+                                     [n * 128 * 4 for n in sizes])
+                self.assertEqual(engine.launches, 5)
+                self.assertLessEqual(engine.peak, budget)
+
     def test_batch(self):
         engine = Batch(PoCL(), block=4096, budget=32768)
         self.addCleanup(engine.clear)

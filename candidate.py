@@ -13,7 +13,7 @@ from resident import PoCL, Search
 
 PROGRAM = r"""
 __kernel void batch(__global const uchar *src, __global const uchar *keys,
-                    uint length, uint starts, __global uint *out) {
+                    uint length, uint starts, uint row, __global uint *out) {
     uint lane = get_global_id(0), k = get_global_id(1);
     uint offset = k * 33, width = keys[offset], hits = 0;
     for (uint i = lane; i < starts && i + width <= length; i += get_global_size(0)) {
@@ -21,7 +21,7 @@ __kernel void batch(__global const uchar *src, __global const uchar *keys,
         while (j < width && src[i+j] == keys[offset+1+j]) ++j;
         hits += j == width;
     }
-    out[k * get_global_size(0) + lane] = hits;
+    out[(row * get_global_size(1) + k) * get_global_size(0) + lane] = hits;
 }
 """
 
@@ -46,13 +46,19 @@ class Batch(Search):
         d = self.device
         lanes = 128
         packed = b''.join(bytes([len(k)]) + k.ljust(32, b'\0') for k in keys)
-        result = np.empty((len(keys), lanes), dtype=np.uint32)
-        scratch = len(packed) + result.nbytes
-        if self.block + 31 + scratch > self.budget:
+        # Preserve the single-block admission limit. Use spare capacity for
+        # distinct output rows, never a larger source block or launch.
+        row_bytes = len(keys) * lanes * np.dtype(np.uint32).itemsize
+        capacity = (self.budget - self.block - 31 - len(packed)) // row_bytes
+        if capacity < 1:
             raise ValueError('insufficient application buffer budget')
         totals = [0] * len(keys)
         if not data:
             return totals
+        blocks = (len(data) + self.block - 1) // self.block
+        rows = min(4, blocks, capacity)
+        result = np.empty((rows, len(keys), lanes), dtype=np.uint32)
+        scratch = len(packed) + result.nbytes
         try:
             while self.used + scratch > self.budget:
                 self._drop()
@@ -69,16 +75,24 @@ class Batch(Search):
                         self.moved += len(view)
                     self.peak = max(self.peak, self.used + scratch)
                     starts = min(self.block, len(view))
-                    self.kernel(d.queue, (lanes, len(keys)), None, buf, patterns,
-                                np.uint32(len(view)), np.uint32(starts), out)
-                    d.cl.enqueue_copy(d.queue, result, out, is_blocking=True)
+                    row = (i // self.block) % rows
+                    event = self.kernel(d.queue, (lanes, len(keys)), None, buf, patterns,
+                                        np.uint32(len(view)), np.uint32(starts), np.uint32(row), out)
                     self.launches += 1
+                    if row + 1 < rows and i + self.block < len(data):
+                        # Finish before the next cache eviction can release buf.
+                        event.wait()
+                        continue
+                    filled = result[:row + 1]
+                    d.cl.enqueue_copy(d.queue, filled, out, is_blocking=True)
                     self.transfers += 1
-                    self.moved += result.nbytes
-                    for j, hits in enumerate(result.sum(axis=1)):
-                        if int(hits) > starts:
-                            raise RuntimeError('invalid result')
-                        totals[j] += int(hits)
+                    self.moved += filled.nbytes
+                    for r, counts in enumerate(filled.sum(axis=2)):
+                        limit = starts if r == row else self.block
+                        for j, hits in enumerate(counts):
+                            if int(hits) > limit:
+                                raise RuntimeError('invalid result')
+                            totals[j] += int(hits)
             return totals
         except Exception:
             self.disabled = True

@@ -8,6 +8,14 @@ Use the existing manual hosted-only CPU workflow on the exact candidate revision
 
 `candidate.trial()` uses separate CPU processes per path and one deterministic 1 MiB corpus, 20 batches of eight patterns per path. Report process peak RSS, setup and total in-worker time including cleanup, nearest-rank p95 and median per batch. Fresh uploads and already-resident data share one compiled program within each path. Transfer counters cover measured batches (not priming); they describe logical copies, not PCIe traffic. Timings exclude process launch, IPC and the parent oracle check. These are screening metrics, not release gates.
 
+`Batch.many` groups up to four block results in a single readback when
+its buffer budget permits. Each launch writes a separate row. The worker
+waits before reusing or evicting source buffers and copies only filled rows,
+including the final partial group. Each row is checked separately. This
+reduces copy calls, not result bytes or kernel launches. Extra output rows
+can displace cached sources. Compare upload counts and end-to-end time
+before treating fewer transfers as a gain. Native routing is unchanged.
+
 ## Before any physical trial
 
 1. Obtain separate approval for an expendable isolated machine (or the limited local check below), exact device binding, maximum temperature, minimum spare memory, maximum telemetry age, maximum runtime and watchdog. Refuse missing or ambiguous inputs. Never use production data or system swap.
