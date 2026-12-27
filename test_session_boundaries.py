@@ -610,6 +610,12 @@ class Boundaries(unittest.TestCase):
             for p95 in (8, 10):
                 with self.subTest(size=size, p95=p95), self.assertRaises(ValueError):
                     status(last, p95_total_ns=p95, **size)
+        # The first completion can precede the other three published rows,
+        # but all four CPU references have already run before dispatch.
+        first = {"batch": 4, "cold": True, "queue_ns": 0}
+        self.assertEqual(status(first, completed=1, p95_total_ns=4)["last"], first)
+        with self.assertRaises(ValueError):
+            status(first, completed=1, p95_total_ns=3)
         # At 19 completions nearest-rank p95 is the maximum; at 20 it is not.
         self.assertEqual(status(last, completed=19, p95_total_ns=10)["last"], last)
         for row in (last, dict(queue_ns=2, cpu_ns=3, device_ns=4)):
@@ -685,6 +691,39 @@ class Boundaries(unittest.TestCase):
         # qualification still has its own minimum CPU time.
         with self.assertRaises(ValueError):
             status(reasons={"qualified": 13, "native-only": 243}, p95_total_ns=1)
+
+    def test_repeated_qualifications_need_room_above_two_nanoseconds(self):
+        from shared_protocol import checked_reply
+        from warm import HISTORY_LIMIT
+
+        def status(size, **fields):
+            row = dict(backend="pocl", remaining_s=1, p95_total_ns=2,
+                       reasons={"calibration": 4, "qualified": 2, "native-only": size - 6},
+                       **fields)
+            return checked_reply(b'{"status":true}', json.dumps(row).encode())
+
+        # Three training rows plus at least the earlier win must exceed 2 ns.
+        # The final win can take exactly 2 ns if its device duration is zero.
+        latest = dict(op="sum", reason="qualified", cpu_ns=2, device_ns=0)
+        for fields in ({}, {"last": latest}):
+            with self.subTest(fields=fields):
+                for size in (60, 79):
+                    with self.assertRaises(ValueError):
+                        status(size, **fields)
+                self.assertEqual(status(80, **fields)["p95_total_ns"], 2)
+        with self.assertRaises(ValueError):
+            status(60, operations={"sum": 6, "compress": 54})
+        # A last win taking more than 2 ns needs its own slot too. A peer
+        # in the batch contributes CPU time even before its row is visible.
+        for last in (dict(latest, device_ns=1), dict(latest, batch=2)):
+            with self.subTest(last=last):
+                with self.assertRaises(ValueError):
+                    status(99, last=last)
+                self.assertEqual(status(100, last=last)["last"], last)
+        # A rolled window can include only the final wins of many buckets.
+        rolled = dict(backend="pocl", remaining_s=1, p95_total_ns=2,
+                      reasons={"qualified": 13, "native-only": HISTORY_LIMIT - 13})
+        self.assertEqual(checked_reply(b'{"status":true}', json.dumps(rolled).encode()), rolled)
 
     def test_status_rejects_conflicting_history_and_cpu_savings_claims(self):
         with patch("shared.socket.socket") as create:
@@ -853,10 +892,17 @@ class Boundaries(unittest.TestCase):
             self.assertEqual(answer()["route"], "verified")
             # Only the device component overflows at eight; nine fits exactly.
             self.assertEqual(answer(total_ns=9)["device_ns"], 4)
+            # Two ticks of queue time may already cover two peers. A third
+            # peer still needs one tick outside the reported stage sum.
+            self.assertEqual(answer(batch=3, total_ns=9)["batch"], 3)
+            self.assertEqual(answer(batch=4, total_ns=10)["batch"], 4)
+            with self.assertRaises(ValueError):
+                answer(batch=4, total_ns=9)
             with self.assertRaises(ValueError):
                 answer(total_ns=8)
             for fields in (dict(op="diff"), dict(bytes=True), dict(bytes=2), dict(backend="native"),
-                           dict(reason="fallback"), dict(client_ns=0), dict(batch=0), dict(cold=1),
+                           dict(reason="fallback"), dict(client_ns=0), dict(batch=0), dict(batch=[]),
+                           dict(cold=1),
                            dict(route="cpu"), dict(total_ns=4), dict(device_ns=-1)):
                 with self.subTest(fields=fields), self.assertRaises(ValueError):
                     answer(**fields)

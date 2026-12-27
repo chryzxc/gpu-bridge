@@ -35,6 +35,11 @@ def p95_index(count):
     return (95 * count - 1) // 100
 
 
+def _valid_batch(row):
+    batch = row.get("batch", 1)
+    return type(batch) is int and 1 <= batch <= _MAX_BATCH
+
+
 def _elapsed_floor(row, reason):
     """Return a lower bound for a partial timing record, or None on conflict."""
     stages = ("queue_ns", "cpu_ns", "device_ns")
@@ -45,7 +50,12 @@ def _elapsed_floor(row, reason):
     # 5 * device < 4 * cpu is impossible with just one CPU tick.
     minimum_cpu = 2 if reason == "qualified" else int(reason in _ATTEMPT_REASONS)
     cpu = row.get("cpu_ns", minimum_cpu)
-    minimum = row.get("queue_ns", 0) + cpu + row.get("device_ns", 0)
+    batch = row.get("batch", 1)
+    # The whole group is queued before any reference runs. Each dispatched
+    # peer took at least one CPU tick. Earlier peers may already be included
+    # in queue_ns; later ones run before dispatch. Do not add them twice.
+    waiting = max(row.get("queue_ns", 0), batch - 1)
+    minimum = waiting + cpu + row.get("device_ns", 0)
     elapsed = row.get("total_ns", minimum)
     if cpu < minimum_cpu or elapsed < minimum:
         return None
@@ -93,7 +103,7 @@ def _valid_receipt(job, result, row):
     if (
         type(backend) is not str or backend not in MAX_SECONDS
         or row["op"] != job.op or type(row["bytes"]) is not int or row["bytes"] != len(job.data)
-        or type(reason) is not str or _elapsed_floor(row, reason) is None
+        or type(reason) is not str or not _valid_batch(row) or _elapsed_floor(row, reason) is None
     ):
         return False
     candidate = backend != "native" and job.op in OPS
@@ -106,7 +116,6 @@ def _valid_receipt(job, result, row):
         return (
             eligible and reason in ("qualified", "calibration")
             and row.keys() == fields | {"batch", "cold", "device_ns"}
-            and type(row["batch"]) is int and 1 <= row["batch"] <= _MAX_BATCH
             and (backend != "gpu" or job.device_bytes + row["batch"] - 1 <= MAX)
             and type(row["cold"]) is bool and not (row["cold"] and reason == "qualified")
         )
@@ -138,26 +147,40 @@ def _valid_budget(backend, budget):
     return size == MAX if not used else size <= MAX - used
 
 
-def _training_capacity(count, p95, latest_ns, attempts, wins):
-    """Bound usable warm calibration rows; negative means the timings conflict."""
+def _training_limit(count, p95, latest_ns, attempts, wins, latest_won):
+    """Upper bound on trained operations; negative means inconsistent timings."""
     if p95 is None or p95 >= 3:
-        return count
+        return len(OPS)
     # The latest row is already excluded from attempts and wins. Reserve
     # its slot first, even when it ran entirely on the CPU.
     tail = count - 1 - p95_index(count) - int(latest_ns > p95)
     if p95 == 0:
         # All attempts, including any training, are already above p95.
-        return count if attempts <= tail else -1
-    # At one tick, qualified jobs are above p95 too. A calibration that
-    # trained the first win needs >= 2 CPU ticks and >= 1 device tick.
-    return tail - wins if p95 == 1 else tail
+        return len(OPS) if attempts <= tail else -1
+    if p95 == 1:
+        # Both the qualifying samples and every win exceed one tick.
+        return min(len(OPS), (tail - wins) // MIN_WARM_SAMPLES)
+    if count == HISTORY_LIMIT:
+        return len(OPS)  # A rolled window may omit all warm observations.
+
+    # At two ticks only the last win in a bucket can fit at or below p95.
+    # Earlier wins either supplied positive device times for the next win
+    # or shared its batch and waited for another CPU reference. An extra
+    # bucket costs more training rows than the one exemption it could add.
+    # A known latest win takes its bucket's exemption, even if we already
+    # reserved its actual duration above. Only earlier wins remain to count.
+    for trained in range(len(OPS), 0, -1):
+        earlier = max(0, wins + int(latest_won) - trained)
+        if trained * MIN_WARM_SAMPLES + earlier <= tail:
+            return trained
+    return 0
 
 
-def _fits_qualifications(operations, spare, warm_slots, wins, latest):
+def _fits_qualifications(operations, spare, limit, wins, latest):
     """Assign wins to trained operations, not to individual timing buckets."""
     # Only four candidate operations. Try their subsets, never individual
     # histories. One operation can qualify many times after training once.
-    limit = min(len(OPS), warm_slots // MIN_WARM_SAMPLES, wins + int(latest is not None))
+    limit = min(limit, wins + int(latest is not None))
     for size in range(1, limit + 1):
         for group in combinations(OPS, size):
             if latest is not None and latest not in group:
@@ -208,8 +231,9 @@ def _fits_remainder(reply, backend, slots, op=None, reason=None, latest_ns=0):
             return False
         attempts = required = verified + fallbacks
     wins = reasons.get("qualified", 0)
-    warm_slots = _training_capacity(count, reply.get("p95_total_ns"), latest_ns, attempts, wins)
-    if warm_slots < (MIN_WARM_SAMPLES if qualified else 0):
+    limit = _training_limit(count, reply.get("p95_total_ns"), latest_ns, attempts,
+                            wins, reason == "qualified")
+    if limit < int(qualified):
         return False
     if backend == "native":
         return required == 0
@@ -235,9 +259,10 @@ def _fits_remainder(reply, backend, slots, op=None, reason=None, latest_ns=0):
     if spare < 0 or not qualified:
         return spare >= 0
     # The cold start may belong to any candidate operation but cannot train.
-    warm_slots = min(warm_slots, reasons.get("calibration", prior) - 1)
+    warm_slots = reasons.get("calibration", prior) - 1
+    limit = min(limit, warm_slots // MIN_WARM_SAMPLES)
     latest = op if reason == "qualified" else None
-    return _fits_qualifications(operations, spare, warm_slots, wins, latest)
+    return _fits_qualifications(operations, spare, limit, wins, latest)
 
 
 def _fits_last(reply, backend, slots, last):
@@ -245,7 +270,7 @@ def _fits_last(reply, backend, slots, last):
         return False
     if "fallback" in last and (type(last["fallback"]) is not str or not last["fallback"]):
         return False
-    if "batch" in last and not (_unsigned(last["batch"]) and 1 <= last["batch"] <= _MAX_BATCH):
+    if not _valid_batch(last):
         return False
     if "cold" in last and type(last["cold"]) is not bool:
         return False

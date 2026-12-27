@@ -35,11 +35,15 @@ Aggregate counts can rule out impossible histories, but cannot show that the war
 
 For both receipts and `last`, reported queue, CPU and device times must be nonnegative integers in nanoseconds. Their sum cannot exceed the reported total. A verified job or fallback needs a positive CPU time: a zero measurement rules out dispatch. Missing stages in a partial `last` give only a lower bound.
 
+All jobs in a batch are queued before CPU verification starts. Each dispatched peer needs at least 1 ns of CPU time, including peers whose results have not appeared in the history yet. Earlier peers may already be included in queue time, so the lower bound for a reported batch is `max(queue_ns, batch - 1) + cpu_ns + device_ns`, not the sum of queue time and all peer costs.
+
 A `qualified` job needs at least 2 ns of CPU time, because a previous positive device time must be strictly below 80% of the current CPU time. Each warm observation that enabled the first qualification needs at least 2 ns of CPU time and 1 ns of device time. The current dispatch can still be slower than the CPU.
 
 With a single completion, its total must equal `p95_total_ns`. For 2–19 completions the nearest-rank p95 is the maximum, so the latest job cannot exceed it. With 20 or more completions, or an unknown window size, a slower latest job is possible.
 
-The client also checks how many attempts, qualifications and required warm observations would have to exceed p95, even if `last` is absent. For example, at most one of 20 completions can be a verification or fallback when p95 is zero. These checks detect contradictions, not whether the timings are accurate.
+The client also checks how many attempts, qualifications and required warm observations would have to exceed p95, even if `last` is absent. For example, at most one of 20 completions can be a verification or fallback when p95 is zero.
+
+With p95 at 2 ns, two `qualified` jobs in the same timing bucket need at least four rows above p95 before the window rolls: three warm observations and the earlier qualified job. If the two jobs ran together, each waited for the other’s CPU reference. Otherwise the earlier dispatch needed a positive device time to keep the bucket qualified. Using separate buckets requires more warm observations, not fewer. These checks detect contradictions, not whether the timings are accurate.
 
 GPU allowance must stay within both caps and account for at least one byte per charged group. A debit can precede completion or survive a failed send, so the client does not infer remaining allowance from completed jobs. Missing optional metrics are not evidence of zero activity, and live telemetry is not independently verified.
 
