@@ -134,4 +134,67 @@ function scanner(path, binary) {
 function createLogScanner(path) { return scanner(path, false); }
 function createBinaryLogScanner(path) { return scanner(path, true); }
 
-module.exports = {createLogScanner, createBinaryLogScanner};
+// A handle owns one immutable input. No process-wide cache or broker state.
+function prepareLog(data, path) {
+  if (!Buffer.isBuffer(data) || !data.length || data.length > 1048576) {
+    throw new RangeError('expected 1 byte to 1 MiB of log output');
+  }
+  const scan = createBinaryLogScanner(path);
+  const snapshot = Buffer.alloc(data.length);
+  snapshot.set(data);
+  return preparedInput(snapshot, scan);
+}
+
+function preparedInput(snapshot, scan) {
+  const cache = new Map();
+  let busy = false;
+  async function batch(groups) {
+    if (!snapshot) throw new Error('prepared input closed');
+    if (busy) throw new Error('prepared input busy');
+    busy = true;
+    try {
+      const size = Array.isArray(groups) ? groups.length : 0;
+      if (!Number.isInteger(size) || size < 1 || size > 16) {
+        throw new RangeError('expected 1-16 groups');
+      }
+      const rows = [];
+      const unique = new Set();
+      for (let i = 0; i < size; i++) {
+        const row = encode(groups[i]).map(key => key.toString());
+        for (const text of row) unique.add(text);
+        if (unique.size > 16) throw new RangeError('at most 16 distinct literals per batch');
+        rows.push(row);
+      }
+      // Resolve hits before eviction so a full cache can mix old and new keys.
+      const answers = new Map();
+      const missing = [];
+      for (const text of unique) {
+        if (cache.has(text)) answers.set(text, cache.get(text));
+        else missing.push(text);
+      }
+      let via = 'cache';
+      if (missing.length) {
+        const result = await scan(snapshot, missing);
+        via = result.via;
+        missing.forEach((text, i) => answers.set(text, result.counts[i]));
+      }
+      for (const [text, count] of answers) {
+        cache.delete(text);
+        if (cache.size === 16) cache.delete(cache.keys().next().value);
+        cache.set(text, count);
+      }
+      return {via, counts: rows.map(row => row.map(text => answers.get(text)))};
+    } finally {
+      busy = false;
+    }
+  }
+  function close() {
+    if (busy) throw new Error('prepared input busy');
+    if (snapshot) snapshot.fill(0);
+    snapshot = null;
+    cache.clear();
+  }
+  return {batch, close};
+}
+
+module.exports = {createLogScanner, createBinaryLogScanner, prepareLog};

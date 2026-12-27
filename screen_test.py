@@ -139,7 +139,10 @@ class SearchScreen(unittest.TestCase):
                                timeout=7, check=True)
                 status = exchange(path, {'status': True})
                 self.assertEqual(status['backend'], 'native')
-                self.assertEqual(status['operations'], {'search': 3})
+                # Three individual searches, two fused cache misses, no cache-hit request.
+                self.assertEqual(status['operations'], {'search': 5})
+                self.assertEqual(status['fallbacks'], 0)
+                self.assertEqual(status['launches'], 0)
             finally:
                 exchange(path, {'stop': True})
         report = subprocess.run(['node', 'screen.cjs'], cwd=Path(__file__).parent,

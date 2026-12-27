@@ -3,7 +3,7 @@
 const assert = require('node:assert/strict');
 const net = require('node:net');
 const {once} = require('node:events');
-const {createLogScanner, createBinaryLogScanner} = require('./build-log.cjs');
+const {createLogScanner, createBinaryLogScanner, prepareLog} = require('./build-log.cjs');
 
 async function main(path) {
   const scan = createLogScanner(path);
@@ -36,9 +36,44 @@ async function main(path) {
   large.fill(32);
   assert.deepEqual(await raw, {via: 'session', counts: [2, 1, 1, 2]});
 
+  const input = Buffer.from(log);
+  const prepared = prepareLog(input, path);
+  input.fill(32);
+  const groups = [['aa', 'WARN'], ['café', 'aa'], ['aa', 'WARN']];
+  await assert.rejects(prepared.batch([['aa'], []]), RangeError);
+  await assert.rejects(prepared.batch([Array.from({length: 16}, (_, i) => String(i)), ['x']]), RangeError);
+  const first = prepared.batch(groups);
+  groups[0][0] = 'changed';
+  assert.throws(() => prepared.close(), /busy/);
+  await assert.rejects(prepared.batch([['aa']]), /busy/);
+  const result = await first;
+  assert.deepEqual(result, {via: 'session', counts: [[2, 1], [1, 2], [2, 1]]});
+  result.counts[0][0] = 0;
+  assert.equal(result.counts[2][0], 2);
+  assert.deepEqual(await prepared.batch([['WARN', 'aa', 'aa']]),
+                   {via: 'cache', counts: [[1, 2, 2]]});
+  assert.deepEqual(await prepared.batch([['aa', 'retry'], ['ERROR']]),
+                   {via: 'session', counts: [[2, 2], [1]]});
+  prepared.close();
+  prepared.close();
+  await assert.rejects(prepared.batch([['aa']]), /closed/);
+  assert.throws(() => prepareLog(Buffer.alloc(0)), RangeError);
+  const local = prepareLog(small);
+  await assert.rejects(local.batch([]), RangeError);
+  await assert.rejects(local.batch(Array(17).fill(['a'])), RangeError);
+  assert.equal((await local.batch([Array.from({length: 16}, (_, i) => String(i))])).via, 'node');
+  assert.equal((await local.batch([['aa']])).via, 'node');
+  assert.equal((await local.batch([['0']])).via, 'node'); // oldest entry evicted
+  local.close();
+
   // A partial frame, conflicting duplicates, impossible count or extra
   // response must not replace the local answer. Use synthetic bytes only.
   const badPath = path + '-fixture';
+  const disconnected = prepareLog(log, badPath);
+  assert.deepEqual(await disconnected.batch([['aa'], ['aa', 'retry']]),
+                   {via: 'fallback', counts: [[2], [2, 2]]});
+  assert.equal((await disconnected.batch([['WARN']])).via, 'node');
+  disconnected.close();
   const offline = createBinaryLogScanner(badPath);
   assert.deepEqual(await offline(log), {via: 'fallback', counts: [1, 1, 2]});
   assert.equal((await offline(log)).via, 'node');

@@ -157,6 +157,38 @@ start, stop or select a backend, or grant permission to use a GPU.
   Node without retrying. The one-second socket budget is cooperative, excludes
   encoding and local work, and cannot cancel a job already accepted by the broker.
 
+### Search one input for several callers
+
+`prepareLog` copies one Buffer (1 byte to 1 MiB). Use a new handle when the
+input changes. No broker is needed by default.
+
+```js
+const {prepareLog} = require('./build-log.cjs');
+async function inspect(output) {
+  const input = prepareLog(output);
+  try {
+    const build = await input.batch([['ERROR', 'WARN'], ['WARN', 'retry']]);
+    const warnings = await input.batch([['WARN']]); // via: 'cache'
+    return {build, warnings};
+  } finally {
+    input.close();
+  }
+}
+```
+
+Supply 1–16 groups of 1–16 literals each, at most 16 distinct literals across
+all groups. Each row in `counts` follows its group's order, including duplicates.
+The handle keeps up to 16 recent counts. A full hit sends nothing. Otherwise
+`via` describes the missing literals only: one local scan, one binary session
+request, or local fallback. `prepareLog(output, path)` opts into the same
+trusted session and limits as `createBinaryLogScanner`. Each remote miss still
+sends the full input once; this is not persistent GPU storage. Cached session
+counts inherit the same trust assumptions as the original reply.
+
+Await each batch before starting another or closing. Busy handles reject work
+rather than queue it. Close clears the owned buffer and cache, not copies in
+other processes or temporary allocations. Limit live handles in the application.
+
 ### Hosted search comparison
 
 The manual CPU workflow also requires Node.js 18+ and runs `screen_test.py` on the hosted runner. `screen.cjs` compares in-process Node search against one new CLI process per job, including serialization and startup. It alternates order across 30 pairs per synthetic fixture (logs, source, overlapping matches), checking each against known counts. `NODE_SCREEN` reports median and nearest-rank p95 in milliseconds. The separate `CPU_OPENCL_SCREEN` compares native, fresh upload and resident search on a different corpus using PoCL on CPU. See [measurement scope](docs/trial.md). Neither comparison qualifies hardware or changes routing.
