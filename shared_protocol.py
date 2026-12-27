@@ -139,7 +139,8 @@ def _valid_budget(backend, budget):
 
 
 _VERIFIED_REASONS = {"calibration", "qualified"}
-_CANDIDATE_REASONS = _VERIFIED_REASONS | {"fallback", "shortcut", "not-faster", "budget"}
+_ATTEMPT_REASONS = _VERIFIED_REASONS | {"fallback"}
+_CANDIDATE_REASONS = _ATTEMPT_REASONS | {"shortcut", "not-faster", "budget"}
 _REASONS = _CANDIDATE_REASONS | {"reused", "native-only", "fault", "stopped"}
 
 
@@ -150,7 +151,8 @@ def _fits_remainder(reply, backend, slots, op=None, reason=None):
     # The first dispatch is cold and does not train the policy. Before the
     # window rolls over, the first qualified job also needs separate warm
     # calibration dispatches in its own bucket. A later row cannot train it.
-    complete = slots + int(reason is not None) < HISTORY_LIMIT
+    count = slots + int(reason is not None)
+    complete = count < HISTORY_LIMIT
     qualified = complete and (reason == "qualified" or "qualified" in reasons)
     prior = int(complete and last.get("cold") is False)
     if qualified:
@@ -169,6 +171,19 @@ def _fits_remainder(reply, backend, slots, op=None, reason=None):
         if verified < prior or fallbacks < 0:
             return False
         required = verified + fallbacks
+    if reply.get("p95_total_ns") == 0:
+        # All attempts took positive CPU time. Only rows strictly above
+        # the percentile rank can have positive totals in this window.
+        positive = (sum(reasons.get(key, 0) for key in _ATTEMPT_REASONS)
+                    if "reasons" in reply else required)
+        # The latest completion was removed from the counts above. Even
+        # a CPU-only latest job may show a positive duration or stage.
+        if reason in _ATTEMPT_REASONS or any(
+            last.get(key) for key in ("total_ns", "queue_ns", "cpu_ns", "device_ns")
+        ):
+            positive += 1
+        if positive > count - 1 - p95_index(count):
+            return False
     if backend == "native":
         return required == 0
     # Reuse completes before a fallback in the same group. Later groups

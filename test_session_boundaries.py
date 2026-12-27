@@ -583,6 +583,32 @@ class Boundaries(unittest.TestCase):
                 self.assertEqual(status(row, completed=20, p95_total_ns=8)["last"], row)
                 self.assertEqual(status(row, p95_total_ns=8)["last"], row)
 
+    def test_zero_p95_limits_positive_completions_even_without_last(self):
+        from shared_protocol import checked_reply
+
+        def status(**fields):
+            row = dict(backend="pocl", remaining_s=1, p95_total_ns=0, **fields)
+            return checked_reply(b'{"status":true}', json.dumps(row).encode())
+
+        # At 20 rows one positive duration fits above p95. A latest win
+        # already counted in the histogram must not consume a second slot.
+        reasons = {"calibration": 1, "native-only": 19}
+        latest = {"reason": "calibration", "cpu_ns": 1, "total_ns": 2}
+        for fields in (dict(reasons=reasons), dict(reasons=reasons, last=latest),
+                       dict(completed=20, fallbacks=1), dict(completed=40, verified=1, fallbacks=1),
+                       dict(verified=12)):
+            with self.subTest(fields=fields):
+                self.assertEqual(status(**fields)["p95_total_ns"], 0)
+        for fields in (
+            dict(completed=1, verified=1), dict(completed=19, fallbacks=1),
+            dict(reasons={"calibration": 1}), dict(operations={"sum": 1}, verified=1),
+            dict(completed=39, verified=1, fallbacks=1), dict(verified=13),
+            dict(reasons=reasons, last={"reason": "native-only", "queue_ns": 1}),
+            dict(completed=20, last={"cold": False}),
+        ):
+            with self.subTest(fields=fields), self.assertRaises(ValueError):
+                status(**fields)
+
     def test_status_rejects_conflicting_history_and_cpu_savings_claims(self):
         with patch("shared.socket.socket") as create:
             sock = create.return_value.__enter__.return_value
