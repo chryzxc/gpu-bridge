@@ -9,6 +9,9 @@ from lab_guard import Guard, Limits
 from telemetry import PCI, _counter, resolve
 from warm import MAX
 
+GPU_TEMP_LIMIT = 65
+GPU_SAMPLE_AGE = 0.5
+
 
 def _start_child(target, pipe, backend, slot, deadline, guard):
     # The spawned copy contains the final prelaunch check, not later heartbeats.
@@ -100,18 +103,37 @@ class Worker:
         self.budget = GPUAllowance() if backend == "gpu" else None
         self.busy = self.temp = self.sample_at = None
 
+    def _publish_sample(self, sample):
+        with self._state:
+            # The optional busy counter belongs to this read cycle only.
+            self.temp, self.sample_at, self.busy = sample.temp, sample.at, None
+
+    def telemetry(self):
+        """Read the latest usable sample without polling or changing worker state."""
+        with self._state:
+            now = monotonic()
+            if (
+                self.backend != "gpu" or self.cancelled.is_set() or self.stopped.is_set()
+                or self.fault.is_set() or self._stale(now)
+                or now >= min(self.end, self.deadline)
+            ):
+                return None, None
+            return self.temp, self.busy
+
     def _monitor(self, guard, binding):
         try:
             while not self.stopped.wait(0.04):
                 sample = binding.sample()
                 guard.check(sample, monotonic())
-                with self._state:
-                    self.temp, self.sample_at = sample.temp, sample.at
+                self._publish_sample(sample)
                 try:
                     busy = _counter(PCI / self.slot / "gpu_busy_percent")
-                    self.busy = busy if 0 <= busy <= 100 else None
                 except (OSError, ValueError):
-                    self.busy = None
+                    pass  # Optional metric; this cycle already cleared it.
+                else:
+                    if 0 <= busy <= 100:
+                        with self._state:
+                            self.busy = busy
                 if monotonic() >= self.end:
                     return
         except Exception:  # noqa: BLE001 - fail closed on telemetry loss
@@ -139,9 +161,16 @@ class Worker:
             finally:
                 self.gate.release()
 
-    def _stale(self):
+    def _stale(self, now=None):
+        if self.backend != "gpu":
+            return False
         at = self.sample_at
-        return self.backend == "gpu" and (at is None or not 0 <= monotonic() - at <= 0.5)
+        if at is None:
+            return True
+        # Unlocked watchdog readers must fetch the sample before the clock.
+        if now is None:
+            now = monotonic()
+        return not 0 <= now - at <= GPU_SAMPLE_AGE
 
     @contextmanager
     def _checked(self, *, before_sample=False):
@@ -213,11 +242,11 @@ class Worker:
                 binding = resolve(self.slot)
                 self.check(before_sample=True)
                 slot = (self.slot, binding.provider.vendor)
-                limits = Limits(self.slot, 65, 0.5, 8 << 20, 2 << 30, 4)
+                limits = Limits(self.slot, GPU_TEMP_LIMIT, GPU_SAMPLE_AGE, 8 << 20, 2 << 30, 4)
                 guard = Guard(limits, opted_in=True)
                 sample = binding.sample()
                 guard.start(sample, monotonic(), limits.budget)
-                self.temp, self.sample_at = sample.temp, sample.at
+                self._publish_sample(sample)
                 self.watch = Thread(
                     target=self._monitor, args=(guard, binding), daemon=True
                 )
@@ -235,7 +264,7 @@ class Worker:
                     # Leave the state lock free for cancellation during the read.
                     sample = binding.sample()
                     guard.check(sample, monotonic(), before_start=True)
-                    self.temp, self.sample_at = sample.temp, sample.at
+                    self._publish_sample(sample)
                     self.check()
                 self.process.start()
                 other.close()

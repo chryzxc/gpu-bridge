@@ -3,10 +3,11 @@
 from binascii import unhexlify
 from types import MappingProxyType
 
-from shared_worker import GPUAllowance
+from shared_worker import GPU_TEMP_LIMIT, GPUAllowance
 from warm import ALL_OPS, HISTORY_LIMIT, MAX, OPS, is_shortcut
 from warm_io import decode_request, parse_object
 
+_MAX_BATCH = 4
 MAX_SECONDS = MappingProxyType({"native": 60, "pocl": 60, "gpu": 4})
 
 
@@ -21,6 +22,34 @@ def submission(obj):
 
 def _unsigned(value):
     return type(value) is int and value >= 0
+
+
+def p95_index(count):
+    """Zero-based nearest-rank index for a nonempty completion window."""
+    return (95 * count - 1) // 100
+
+
+def _valid_timing(row, *, attempted, count=None, p95=None):
+    # Receipts require the base fields; last may be partial. All durations
+    # come from the same clock and the three measured stages do not overlap.
+    stages = ("queue_ns", "cpu_ns", "device_ns")
+    if not all(_unsigned(row[key]) for key in (*stages, "total_ns") if key in row):
+        return False
+    elapsed = row.get("total_ns")
+    # The router vetoes candidate work on a zero CPU measurement. Even
+    # when a partial row omits it, an attempt needs at least one clock tick.
+    cpu = row.get("cpu_ns", 1 if attempted else 0)
+    if attempted and not cpu:
+        return False
+    minimum = row.get("queue_ns", 0) + cpu + row.get("device_ns", 0)
+    if elapsed is not None and minimum > elapsed:
+        return False
+    if p95 is None or not count or p95_index(count) != count - 1:
+        return True
+    # Here the percentile is the maximum. With one row it is also exact.
+    if elapsed is None:
+        return minimum <= p95
+    return elapsed == p95 if count == 1 else elapsed <= p95
 
 
 def _valid_result(job, value):
@@ -64,10 +93,9 @@ def _valid_receipt(job, result, row):
     if (
         type(backend) is not str or backend not in MAX_SECONDS
         or row["op"] != job.op or type(row["bytes"]) is not int or row["bytes"] != len(job.data)
-        or not all(_unsigned(row[k]) for k in ("queue_ns", "cpu_ns", "total_ns"))
+        or not _valid_timing(row, attempted=row["route"] == "verified" or reason == "fallback")
     ):
         return False
-    remaining = row["total_ns"] - row["queue_ns"] - row["cpu_ns"]
     candidate = backend != "native" and job.op in OPS
     # The budget precedes shortcuts. We know the initial allowance, not
     # what other clients spent. Each additional job needs at least one byte.
@@ -78,12 +106,11 @@ def _valid_receipt(job, result, row):
         return (
             eligible and reason in ("qualified", "calibration")
             and row.keys() == fields | {"batch", "cold", "device_ns"}
-            and type(row["batch"]) is int and 1 <= row["batch"] <= 4
+            and type(row["batch"]) is int and 1 <= row["batch"] <= _MAX_BATCH
             and (backend != "gpu" or job.device_bytes + row["batch"] - 1 <= MAX)
             and type(row["cold"]) is bool and not (row["cold"] and reason == "qualified")
-            and _unsigned(row["device_ns"]) and row["device_ns"] <= remaining
         )
-    if row["route"] != "cpu" or remaining < 0:
+    if row["route"] != "cpu":
         return False
     if reason == "fallback":
         return (eligible and row.keys() == fields | {"fallback"}
@@ -111,8 +138,110 @@ def _valid_budget(backend, budget):
     return size == MAX if not used else size <= MAX - used
 
 
-_CANDIDATE_REASONS = {"calibration", "qualified", "fallback", "shortcut", "not-faster", "budget"}
+_VERIFIED_REASONS = {"calibration", "qualified"}
+_CANDIDATE_REASONS = _VERIFIED_REASONS | {"fallback", "shortcut", "not-faster", "budget"}
 _REASONS = _CANDIDATE_REASONS | {"reused", "native-only", "fault", "stopped"}
+
+
+def _fits_remainder(reply, backend, slots, op=None, reason=None):
+    """Can the other completions fit after reserving the latest row, if known?"""
+    reasons = reply.get("reasons", {}).copy()
+    last = reply.get("last") or {}
+    # Sessions retain the engine. Before history can roll over, an explicitly
+    # warm result requires an earlier verification from a different batch.
+    warm = last.get("cold") is False or reason == "qualified"
+    prior = int(warm and slots + 1 < HISTORY_LIMIT)
+    if "reasons" in reply:
+        if reason is not None:
+            reasons[reason] -= 1
+        if sum(reasons.get(key, 0) for key in _VERIFIED_REASONS) < prior:
+            return False
+        required = sum(reasons.get(key, 0) for key in _CANDIDATE_REASONS)
+    else:
+        # Without a histogram only the supplied totals constrain earlier rows.
+        win, miss = int(reason in _VERIFIED_REASONS), int(reason == "fallback")
+        verified = reply.get("verified", win + prior) - win
+        fallbacks = reply.get("fallbacks", miss) - miss
+        if verified < prior or fallbacks < 0:
+            return False
+        required = verified + fallbacks
+    if backend == "native":
+        return required == 0
+    # Reuse completes before a fallback in the same group. Later groups
+    # start empty: reserve a same-operation CPU reference marked fault.
+    after_fallback = reason == "reused" and ("fallback" in reasons or reply.get("fallbacks"))
+    if after_fallback:
+        if "reasons" in reply and "fault" not in reasons:
+            return False
+        slots -= 1
+    if "operations" not in reply:
+        return required <= slots
+    operations = reply["operations"].copy()
+    if op is not None:
+        operations[op] -= 2 if after_fallback else 1
+        if operations[op] < 0:
+            return False
+    eligible = sum(operations.get(key, 0) for key in OPS)
+    # A sum is a candidate operation but has no shortcut.
+    return (
+        required <= eligible
+        and reasons.get("native-only", 0) <= slots - eligible
+        and reasons.get("shortcut", 0) <= eligible - operations.get("sum", 0)
+    )
+
+
+def _fits_last(reply, backend, slots, last):
+    if not slots:
+        return False
+    if "fallback" in last and (type(last["fallback"]) is not str or not last["fallback"]):
+        return False
+    if "batch" in last and not (_unsigned(last["batch"]) and 1 <= last["batch"] <= _MAX_BATCH):
+        return False
+    if "cold" in last and type(last["cold"]) is not bool:
+        return False
+    dispatched = last.keys() & {"batch", "cold", "device_ns"}
+    # A partial last row needs one possible pairing, not a guessed default.
+    # Only the fixed reason and operation vocabularies are searched.
+    reasons = reply.get("reasons", {})
+    if last.get("cold"):
+        # While this first batch is completing, every verification so far
+        # belongs to it. Some peers may not have published their rows yet.
+        wins = reply.get("verified", reasons.get("calibration", 0))
+        if "qualified" in reasons or wins > last.get("batch", _MAX_BATCH):
+            return False
+    for reason in reply.get("reasons", _REASONS):
+        if last.get("reason", reason) != reason or ("fallback" in last and reason != "fallback"):
+            continue
+        route = "verified" if reason in _VERIFIED_REASONS else "cpu"
+        if (dispatched and route != "verified") or (reason == "qualified" and last.get("cold")):
+            continue
+        if last.get("route", route) != route or (reason == "budget" and backend != "gpu"):
+            continue
+        if not _valid_timing(
+            last, attempted=route == "verified" or reason == "fallback",
+            count=slots, p95=reply.get("p95_total_ns"),
+        ):
+            continue
+        # A disabled router can still reuse a CPU answer. After stop even a
+        # reused answer is marked stopped. One failed batch may span several rows.
+        if "stopped" in reasons and reason != "stopped":
+            continue
+        if reason not in ("fault", "reused", "stopped"):
+            if "fault" in reasons:
+                continue
+            if reason != "fallback" and ("fallback" in reasons or reply.get("fallbacks")):
+                continue
+        for op in reply.get("operations", ALL_OPS):
+            if last.get("op", op) != op:
+                continue
+            candidate = backend != "native" and op in OPS
+            if reason in _CANDIDATE_REASONS and not candidate:
+                continue
+            if (reason == "native-only" and candidate) or (reason == "shortcut" and op == "sum"):
+                continue
+            if _fits_remainder(reply, backend, slots - 1, op, reason):
+                return True
+    return False
 
 
 def _valid_history(reply, backend):
@@ -134,41 +263,59 @@ def _valid_history(reply, backend):
             return False
         total = size
 
-    if "p95_total_ns" in reply:
-        p95 = reply["p95_total_ns"]
-        if p95 is not None and not _unsigned(p95):
+    # Null last or null p95 establishes an empty window. Omission does not.
+    last = reply.get("last")
+    if ("last" in reply and last is None) or reply.get("p95_total_ns", 0) is None:
+        if total:
             return False
-        if total is not None and (total == 0) != (p95 is None):
+        total = 0
+    if "p95_total_ns" in reply and reply["p95_total_ns"] is not None:
+        if not _unsigned(reply["p95_total_ns"]) or total == 0:
             return False
 
-    verified, fallbacks = reply.get("verified", 0), reply.get("fallbacks", 0)
-    if not _unsigned(verified) or not _unsigned(fallbacks):
+    if not all(_unsigned(reply.get(key, 0)) for key in ("verified", "fallbacks")):
         return False
-    required = verified + fallbacks
     if "reasons" in reply:
         reasons = reply["reasons"]
-        wins = reasons.get("calibration", 0) + reasons.get("qualified", 0)
-        if "verified" in reply and verified != wins:
+        wins = sum(reasons.get(key, 0) for key in _VERIFIED_REASONS)
+        if "verified" in reply and reply["verified"] != wins:
             return False
-        if "fallbacks" in reply and fallbacks != reasons.get("fallback", 0):
+        if "fallbacks" in reply and reply["fallbacks"] != reasons.get("fallback", 0):
             return False
         if "budget" in reasons and backend != "gpu":
             return False
-        required = sum(reasons.get(key, 0) for key in _CANDIDATE_REASONS)
-    if required and "p95_total_ns" in reply and reply["p95_total_ns"] is None:
+    # The first failed dispatch disables new attempts. All fallback rows
+    # therefore come from at most one batch, even when counts are partial.
+    if reply.get("fallbacks", reply.get("reasons", {}).get("fallback", 0)) > _MAX_BATCH:
         return False
-    if backend == "native":
-        return required == 0
-    if "operations" not in reply:
-        return required <= (total if total is not None else HISTORY_LIMIT)
-    operations = reply["operations"]
-    eligible = sum(operations.get(op, 0) for op in OPS)
+    slots = total if total is not None else HISTORY_LIMIT
+    if last is None:
+        return _fits_remainder(reply, backend, slots)
+    return type(last) is dict and _fits_last(reply, backend, slots, last)
+
+
+def _valid_telemetry(reply, backend):
+    # History is copied before the sensor snapshot. A fault or fallback
+    # disables offload for the rest of this session; a stop need not be a fault.
     reasons = reply.get("reasons", {})
-    # A sum is a candidate operation but has no shortcut.
-    return (
-        required <= eligible
-        and reasons.get("native-only", 0) <= sum(operations.values()) - eligible
-        and reasons.get("shortcut", 0) <= eligible - operations.get("sum", 0)
+    last = reply.get("last") or {}
+    faulted = (
+        reply.get("fallbacks", 0) > 0 or "fallback" in reasons or "fault" in reasons
+        or last.get("reason") in ("fallback", "fault") or "fallback" in last
+    )
+    failed = reply.get("failed", faulted)
+    if type(failed) is not bool or (faulted and not failed):
+        return False
+    stopped = "stopped" in reasons or last.get("reason") == "stopped"
+    temp, busy = reply.get("temperature_c"), reply.get("gpu_busy_pct")
+    if failed or stopped or backend != "gpu":
+        return temp is None and busy is None
+    if temp is not None and not (type(temp) in (int, float) and 0 <= temp < GPU_TEMP_LIMIT):
+        return False
+    # Partial status is permitted, but an explicitly missing sample cannot
+    # have a busy counter. Rounded remaining_s is not a freshness check.
+    return busy is None or (
+        _unsigned(busy) and busy <= 100 and ("temperature_c" not in reply or temp is not None)
     )
 
 
@@ -181,6 +328,7 @@ def _valid_status(reply):
         and reply.get("cpu_saved_ns") is None
         and ("gpu_budget" not in reply or _valid_budget(backend, reply["gpu_budget"]))
         and _valid_history(reply, backend)
+        and _valid_telemetry(reply, backend)
     )
 
 

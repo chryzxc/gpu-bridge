@@ -10,7 +10,7 @@ from tempfile import TemporaryDirectory
 from threading import BoundedSemaphore
 from time import monotonic, perf_counter_ns
 
-from shared_protocol import MAX_SECONDS, checked_reply, submission
+from shared_protocol import MAX_SECONDS, checked_reply, p95_index, submission
 from shared_worker import Worker, child
 from telemetry import _slot
 from warm import MAX, Router
@@ -86,24 +86,31 @@ class Session:
         last = rows[-1].copy() if rows else None
         totals = sorted(row["total_ns"] for row in rows)
         w = self.worker
+        budget = w.budget.remaining() if w.budget is not None else None
+        temp, busy = w.telemetry()
+        # A mismatch can disable routing while the worker is still sampling.
+        # Read both sticky failure flags after taking the sensor snapshot.
+        failed = self.router.failed or w.fault.is_set()
+        if failed:
+            temp = busy = None
         return {
             "backend": w.backend,
-            "gpu_budget": w.budget.remaining() if w.budget is not None else None,
+            "gpu_budget": budget,
             "completed": len(rows),
             "reasons": dict(Counter(row["reason"] for row in rows)),
             "operations": dict(Counter(row["op"] for row in rows)),
-            "p95_total_ns": totals[(95 * len(totals) - 1) // 100] if totals else None,
+            "p95_total_ns": totals[p95_index(len(totals))] if totals else None,
             "queued": self.router.q.qsize(),
             "batch_wait_ms": self.router.batch_wait_ms,
             "verified": sum(x["route"] == "verified" for x in rows),
             "fallbacks": sum("fallback" in x for x in rows),
-            "failed": self.router.failed or w.fault.is_set(),
+            "failed": failed,
             "starts": w.starts,
             "uploads": w.uploads,
             "launches": w.launches,
             "startup_ns": self.open_ns,
-            "gpu_busy_pct": None if w.stopped.is_set() or w.fault.is_set() else w.busy,
-            "temperature_c": None if w.stopped.is_set() or w.fault.is_set() else w.temp,
+            "gpu_busy_pct": busy,
+            "temperature_c": temp,
             "cpu_saved_ns": None,
             "last": last,
             "remaining_s": round(max(0, self.end - monotonic()), 2),

@@ -189,6 +189,366 @@ class Boundaries(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     status(dict(bytes_left=MAX, groups_left=16), backend)
 
+    def test_status_hides_expired_samples_without_waiting_for_watchdog(self):
+        from shared import Session
+
+        worker = Worker("gpu", None, 4, None, 1)
+        session = Mock(worker=worker, end=worker.end, open_ns=None)
+        session.router.history = []
+        session.router.failed = False
+        worker.temp, worker.busy, worker.sample_at = 42.5, 0, 1
+
+        def readings():
+            row = Session.status(session)
+            return row["temperature_c"], row["gpu_busy_pct"]
+
+        clock = Mock(return_value=1.5)
+        with patch("shared_worker.monotonic", clock), patch("shared.monotonic", clock):
+            self.assertEqual(readings(), (42.5, 0))
+            for at in (None, 0.99, 1.51):
+                worker.sample_at = at
+                self.assertEqual(readings(), (None, None))
+            worker.sample_at = 1
+            worker.deadline = 1.5
+            self.assertEqual(readings(), (None, None))
+            self.assertFalse(worker.fault.is_set())  # Status is observational.
+            worker.deadline = worker.end
+            session.router.failed = True
+            self.assertEqual(readings(), (None, None))
+            session.router.failed = False
+            for flag in (worker.cancelled, worker.stopped, worker.fault):
+                flag.set()
+                self.assertEqual(readings(), (None, None))
+                flag.clear()
+            worker.deadline = worker.end + 1
+            clock.return_value = worker.sample_at = worker.end - 0.001
+            self.assertEqual(Session.status(session)["remaining_s"], 0)
+            self.assertEqual(readings(), (42.5, 0))
+            clock.return_value = worker.sample_at = worker.end
+            self.assertEqual(readings(), (None, None))
+
+    def test_status_rechecks_failure_after_observing_the_sample(self):
+        from shared import Session
+
+        for source in ("router", "worker"):
+            with self.subTest(source=source):
+                worker = Worker("gpu", None, 4, None, 1)
+                session = Mock(worker=worker, end=worker.end, open_ns=None)
+                session.router.history = []
+                session.router.failed = False
+
+                def sample():
+                    # A mismatch can retire the router before worker shutdown.
+                    if source == "router":
+                        session.router.failed = True
+                    else:
+                        worker.fault.set()
+                    return 41, 0
+
+                with patch.object(worker, "telemetry", side_effect=sample):
+                    row = Session.status(session)
+                self.assertIs(row["failed"], True)
+                self.assertIsNone(row["temperature_c"])
+                self.assertIsNone(row["gpu_busy_pct"])
+
+    def test_telemetry_drops_previous_busy_while_reading_next_counter(self):
+        from lab_guard import Sample
+
+        worker = Worker("gpu", "fixture", 4, None, 1)
+        worker.temp, worker.busy, worker.sample_at = 36, 77, 1
+        binding = Mock()
+        binding.sample.return_value = Sample("fixture", 1.25, 40, 4 << 30)
+        observed = []
+
+        def counter(path):
+            # Observe the in-flight update without blocking on the state lock.
+            acquired = worker._state.acquire(blocking=False)
+            if acquired:
+                worker._state.release()
+                observed.append(worker.telemetry())
+            return 12
+
+        with (
+            patch("shared_worker.monotonic", return_value=1.25),
+            patch.object(worker.stopped, "wait", side_effect=[False, True]),
+            patch("shared_worker._counter", side_effect=counter),
+        ):
+            worker._monitor(Mock(), binding)
+            self.assertEqual(observed, [(40, None)])
+            self.assertEqual(worker.telemetry(), (40, 12))
+            self.assertFalse(worker.fault.is_set())
+
+        for missing in (OSError("unavailable"), ValueError("invalid"), -1, 101):
+            worker.busy = 12
+            with (
+                self.subTest(missing=missing),
+                patch("shared_worker.monotonic", return_value=1.25),
+                patch.object(worker.stopped, "wait", side_effect=[False, True]),
+                patch("shared_worker._counter", side_effect=[missing]),
+            ):
+                worker._monitor(Mock(), binding)
+                self.assertEqual(worker.telemetry(), (40, None))
+                self.assertFalse(worker.fault.is_set())
+
+    def test_status_checks_optional_sensor_fields_without_inferring_sample_age(self):
+        from shared_protocol import checked_reply
+
+        def status(**fields):
+            row = {"backend": "gpu", "remaining_s": 0, **fields}
+            return checked_reply(b'{"status":true}', json.dumps(row).encode())
+
+        # Time is rounded for display; zero alone does not prove expiry.
+        for busy in (0, 100, None):
+            row = status(temperature_c=64.999, gpu_busy_pct=busy, failed=False)
+            self.assertEqual(row["gpu_busy_pct"], busy)
+        self.assertEqual(status(gpu_busy_pct=17)["gpu_busy_pct"], 17)
+        self.assertIsNone(status(backend="native", temperature_c=None)["temperature_c"])
+        self.assertIsNone(status(failed=True, gpu_busy_pct=None)["gpu_busy_pct"])
+        self.assertIsNone(status(last=None, temperature_c=0)["last"])
+        for fields in (dict(last=[]), dict(failed=1), dict(failed=None), dict(temperature_c=True),
+                       dict(temperature_c=-1), dict(temperature_c=65), dict(temperature_c="40"),
+                       dict(gpu_busy_pct=-1), dict(gpu_busy_pct=101), dict(gpu_busy_pct=1.5),
+                       dict(gpu_busy_pct=False), dict(backend="pocl", temperature_c=40),
+                       dict(backend="native", gpu_busy_pct=0), dict(failed=True, temperature_c=40),
+                       dict(gpu_busy_pct=0, temperature_c=None), dict(failed=True, gpu_busy_pct=1)):
+            with self.subTest(fields=fields), self.assertRaises(ValueError):
+                status(**fields)
+
+    def test_terminal_history_rules_out_live_readings_even_without_failed(self):
+        from shared_protocol import checked_reply
+
+        def status(**fields):
+            row = {"backend": "gpu", "remaining_s": 1, **fields}
+            return checked_reply(b'{"status":true}', json.dumps(row).encode())
+
+        for history in (
+            {"fallbacks": 1}, {"reasons": {"fallback": 1}}, {"reasons": {"fault": 1}},
+            {"last": {"reason": "fault"}}, {"last": {"reason": "fallback"}},
+            {"last": {"fallback": "ValueError"}},
+        ):
+            with self.subTest(history=history):
+                self.assertEqual(status(**history)["backend"], "gpu")
+                self.assertTrue(status(**history, failed=True)["failed"])
+                for extra in ({"failed": False}, {"temperature_c": 40}, {"gpu_busy_pct": 0}):
+                    with self.subTest(extra=extra), self.assertRaises(ValueError):
+                        status(**history, **extra)
+
+        # A stop is final but need not be a failure. Budget skips are not final.
+        for history in ({"reasons": {"stopped": 1}}, {"last": {"reason": "stopped"}}):
+            self.assertFalse(status(**history, failed=False)["failed"])
+            with self.assertRaises(ValueError):
+                status(**history, temperature_c=40)
+        row = status(reasons={"budget": 1}, fallbacks=0, failed=False, gpu_busy_pct=0)
+        self.assertEqual(row["gpu_busy_pct"], 0)
+
+    def test_status_round_trip_checks_last_without_a_reason_histogram(self):
+        from shared import Session
+        from shared_protocol import checked_reply
+
+        worker = Worker("pocl", None, 4, None, 1)
+        session = Mock(worker=worker, end=worker.end, open_ns=0)
+        session.router.failed = True
+        session.router.batch_wait_ms = 0
+        session.router.q.qsize.return_value = 0
+        row = dict(op="sum", bytes=1, queue_ns=1, cpu_ns=2, total_ns=6, route="cpu")
+        session.router.history = [dict(row, reason="fallback", fallback="ValueError")]
+
+        def check(snapshot):
+            return checked_reply(b'{"status":true}', json.dumps(snapshot).encode())
+
+        with patch("shared.monotonic", return_value=3):
+            first = Session.status(session)
+            session.router.history.append(dict(row, reason="fault"))
+            later = Session.status(session)
+        self.assertEqual(check(first), first)
+        self.assertEqual(check(later), later)
+        self.assertEqual(later["fallbacks"], 1)
+        self.assertEqual(later["last"]["reason"], "fault")
+        # Without the histogram, only the last row proves the count is wrong.
+        del first["reasons"]
+        self.assertEqual(check(first), first)
+        with self.assertRaises(ValueError):
+            check(dict(first, fallbacks=0))
+
+    def test_last_completion_must_fit_the_same_history_as_the_counts(self):
+        from shared_protocol import checked_reply
+
+        def status(**fields):
+            row = dict(backend="gpu", remaining_s=1, failed=True,
+                       temperature_c=None, gpu_busy_pct=None)
+            row.update(fields)
+            return checked_reply(b'{"status":true}', json.dumps(row).encode())
+
+        detail = {"fallback": "ValueError"}
+        # The worker may fail without a completed job. An omitted last row
+        # says nothing about counts; an explicit null means empty history.
+        self.assertIsNone(status(completed=0, fallbacks=0, last=None)["last"])
+        self.assertEqual(status(fallbacks=1)["fallbacks"], 1)
+        self.assertEqual(status(last=detail, fallbacks=1)["last"], detail)
+        self.assertEqual(status(last=detail, fallbacks=4)["last"], detail)
+        self.assertEqual(status(last=detail, reasons={"fallback": 4})["last"], detail)
+        self.assertEqual(status(last=detail, reasons={"fallback": 1})["last"], detail)
+        self.assertEqual(status(last={"reason": "fault"}, completed=2, fallbacks=1,
+                                reasons={"fallback": 1, "fault": 1})["completed"], 2)
+        for fields in (
+            dict(last=detail, fallbacks=0),
+            dict(fallbacks=5),
+            dict(reasons={"fallback": 5}),
+            dict(last={"reason": "fallback"}, fallbacks=0),
+            dict(last=detail, completed=0),
+            dict(last=detail, p95_total_ns=None),
+            dict(last=detail, reasons={"fault": 1}),
+            dict(last={**detail, "reason": "stopped"}),
+            dict(last={**detail, "route": "verified"}),
+            dict(last=detail, operations={"compress": 1}),
+            dict(last=detail, backend="native"),
+            dict(last={"reason": "fault"}, reasons={"fallback": 1}),
+            dict(last={"reason": "stopped"}, reasons={"fault": 1}),
+            dict(last={"reason": "fault"}, completed=1, fallbacks=1),
+            dict(last={"reason": "stopped"}, completed=1, verified=1),
+            dict(last=None, completed=1),
+            dict(last=None, fallbacks=1),
+        ):
+            with self.subTest(fields=fields), self.assertRaises(ValueError):
+                status(**fields)
+
+    def test_partial_last_reserves_one_compatible_operation_and_reason(self):
+        from shared_protocol import checked_reply
+
+        def status(last, **fields):
+            row = dict(backend="gpu", remaining_s=1, last=last)
+            row.update(fields)
+            return checked_reply(b'{"status":true}', json.dumps(row).encode())
+
+        # Counts describe the whole window, not just the rows before last.
+        mixed = dict(operations={"sum": 1, "compress": 1}, verified=1)
+        self.assertEqual(status({"op": "compress"}, **mixed)["verified"], 1)
+        self.assertEqual(status({"route": "verified"}, **mixed)["verified"], 1)
+        # The first completion of a batch can be observed before its peers.
+        cold = {"batch": 4, "cold": True, "device_ns": 0}
+        self.assertEqual(status(cold, verified=1, completed=1)["last"], cold)
+        self.assertEqual(status({"reason": "reused"}, fallbacks=1, completed=3)["fallbacks"], 1)
+        self.assertEqual(status({"op": "sum", "reason": "native-only"},
+                                backend="native")["backend"], "native")
+        reasons = {"shortcut": 1, "calibration": 1}
+        pair = dict(operations={"sum": 1, "diff": 1}, reasons=reasons)
+        self.assertEqual(status({"op": "sum", "route": "verified"}, **pair)["reasons"], reasons)
+        self.assertEqual(status({"op": "diff", "route": "cpu"}, **pair)["reasons"], reasons)
+        for last, counts in (
+            ({"op": "sum", "route": "cpu"}, mixed),
+            ({"op": "diff", "route": "verified"}, pair),
+            ({"op": "sum", "reason": "shortcut"}, pair),
+            ({"reason": "calibration"}, dict(verified=0)),
+            ({"route": "verified"}, dict(verified=0)),
+            ({"cold": False}, dict(verified=0)),
+            ({"batch": 1, "route": "cpu"}, {}),
+            ({"device_ns": 0, "reason": "fallback"}, {}),
+            ({"cold": True, "reason": "qualified"}, {}),
+            ({"batch": 5}, {}), ({"batch": True}, {}),
+            ({"cold": 0}, {}), ({"device_ns": -1}, {}),
+            ({"reason": "qualified", "route": "cpu"}, {}),
+            ({"reason": "reused"}, dict(completed=1, fallbacks=1)),
+            ({"route": "cpu"}, dict(completed=1, verified=1)),
+            ({"op": "compress", "fallback": "ValueError"}, {}),
+            ({"op": "sum", "reason": "native-only"}, {}),
+            ({"reason": "budget"}, dict(backend="pocl")),
+            ({"route": "verified"}, dict(backend="native")),
+            ({"reason": "fallback"}, dict(reasons={"fallback": 1, "fault": 1})),
+            ({"reason": "qualified"}, dict(fallbacks=1, completed=2)),
+            ({"reason": "fault"}, dict(reasons={"stopped": 1, "fault": 1})),
+            ({"route": "other"}, {}), ({"op": []}, {}), ({"reason": None}, {}),
+            ({"fallback": ""}, {}), ({"fallback": True}, {}),
+        ):
+            with self.subTest(last=last, counts=counts), self.assertRaises(ValueError):
+                status(last, **counts)
+
+    def test_cold_verifications_are_limited_to_the_first_dispatch(self):
+        from shared_protocol import checked_reply
+
+        def status(last, **counts):
+            row = dict(backend="pocl", remaining_s=1, last=last, **counts)
+            return checked_reply(b'{"status":true}', json.dumps(row).encode())
+
+        cold = {"cold": True, "batch": 2}
+        # Other CPU completions may precede this batch. Its second result
+        # need not be visible yet, even when its batch size is already known.
+        for wins in (1, 2):
+            self.assertEqual(status(cold, completed=3, verified=wins)["last"], cold)
+        self.assertEqual(status({"cold": True}, verified=4)["verified"], 4)
+        self.assertEqual(status({"cold": False}, completed=2, verified=2)["verified"], 2)
+        # A full deque need not contain the first dispatch anymore.
+        self.assertEqual(status({"cold": False}, completed=256, verified=1)["verified"], 1)
+        for last, fields in (
+            ({"cold": True, "batch": 1}, dict(completed=2, verified=2)),
+            (cold, dict(reasons={"calibration": 3})),
+            (cold, dict(reasons={"calibration": 1, "qualified": 1})),
+            ({"cold": True}, dict(verified=5)),
+            ({"cold": False}, dict(completed=1)),
+            ({"cold": False}, dict(completed=3, verified=1)),
+        ):
+            with self.subTest(last=last, fields=fields), self.assertRaises(ValueError):
+                status(last, **fields)
+
+    def test_reuse_after_fallback_needs_a_new_reference_in_a_later_group(self):
+        from shared_protocol import checked_reply
+
+        def status(**fields):
+            row = dict(backend="gpu", remaining_s=1, last={"reason": "reused", "op": "sum"},
+                       **fields)
+            return checked_reply(b'{"status":true}', json.dumps(row).encode())
+
+        reasons = {"fallback": 1, "fault": 1, "reused": 1}
+        self.assertEqual(status(reasons=reasons, operations={"sum": 2, "diff": 1})["reasons"], reasons)
+        self.assertEqual(status(fallbacks=1)["fallbacks"], 1)
+        # Without a fallback a pending candidate can seed reuse before it
+        # completes, so a single visible reused row is possible.
+        self.assertEqual(status(completed=1, fallbacks=0)["completed"], 1)
+        for fields in (
+            dict(completed=2, fallbacks=1),
+            dict(completed=3, verified=1, fallbacks=1),
+            dict(reasons={"fallback": 1, "reused": 2}),
+            dict(reasons=reasons, operations={"sum": 1, "diff": 2}),
+            dict(fallbacks=1, operations={"sum": 2, "compress": 1}),
+        ):
+            with self.subTest(fields=fields), self.assertRaises(ValueError):
+                status(**fields)
+
+    def test_status_timing_bounds_follow_the_known_completion_window(self):
+        from shared_protocol import checked_reply
+
+        def status(last, **fields):
+            row = dict(backend="pocl", remaining_s=1, last=last, **fields)
+            return checked_reply(b'{"status":true}', json.dumps(row).encode())
+
+        # All four timings use the same clock. Missing parts are unknown,
+        # but the sum of the supplied parts still bounds the elapsed time.
+        last = dict(queue_ns=2, cpu_ns=3, device_ns=4, total_ns=9)
+        self.assertEqual(status(last, completed=1, p95_total_ns=9)["last"], last)
+        self.assertEqual(status(dict(cpu_ns=0), p95_total_ns=0)["last"], {"cpu_ns": 0})
+        for field in last:
+            for bad in (None, True, -1, 0.5):
+                with self.subTest(field=field, bad=bad), self.assertRaises(ValueError):
+                    status({**last, field: bad})
+        with self.assertRaises(ValueError):
+            status(dict(last, total_ns=8))
+        with self.assertRaises(ValueError):
+            status(dict(cpu_ns=3, total_ns=2))
+        # With one completion p95 is that job, even if the only source of
+        # the window size is an operation or reason histogram.
+        for size in (dict(completed=1), dict(operations={"sum": 1}),
+                     dict(reasons={"calibration": 1})):
+            for p95 in (8, 10):
+                with self.subTest(size=size, p95=p95), self.assertRaises(ValueError):
+                    status(last, p95_total_ns=p95, **size)
+        # At 19 completions nearest-rank p95 is the maximum; at 20 it is not.
+        self.assertEqual(status(last, completed=19, p95_total_ns=10)["last"], last)
+        for row in (last, dict(queue_ns=2, cpu_ns=3, device_ns=4)):
+            with self.subTest(row=row):
+                with self.assertRaises(ValueError):
+                    status(row, completed=19, p95_total_ns=8)
+                self.assertEqual(status(row, completed=20, p95_total_ns=8)["last"], row)
+                self.assertEqual(status(row, p95_total_ns=8)["last"], row)
+
     def test_status_rejects_conflicting_history_and_cpu_savings_claims(self):
         with patch("shared.socket.socket") as create:
             sock = create.return_value.__enter__.return_value
@@ -308,6 +668,38 @@ class Boundaries(unittest.TestCase):
                     exchange("queue", request)
             sock.recv.return_value = b'{"error":"busy"}\n'
             self.assertEqual(exchange("queue", {"op": "bad"}), {"error": "busy"})
+
+    def test_attempted_dispatch_requires_a_positive_cpu_reference(self):
+        from shared_protocol import checked_reply
+
+        def status(last, **fields):
+            row = dict(backend="pocl", remaining_s=1, last=last, **fields)
+            return checked_reply(b'{"status":true}', json.dumps(row).encode())
+
+        def receipt(fields, cpu):
+            row = dict(backend="pocl", op="sum", bytes=1, queue_ns=0, total_ns=2,
+                       cpu_ns=cpu, **fields)
+            return checked_reply(b'{"op":"sum","data":"01","receipt":true}',
+                                 json.dumps(dict(result=1, receipt=row)).encode())
+
+        skipped = dict(route="cpu", reason="not-faster")
+        self.assertEqual(receipt(skipped, 0)["receipt"]["cpu_ns"], 0)
+        self.assertEqual(status(dict(skipped, cpu_ns=0))["last"]["cpu_ns"], 0)
+        for fields in (dict(route="verified", reason="calibration", batch=1, cold=True, device_ns=0),
+                       dict(route="cpu", reason="fallback", fallback="ValueError")):
+            with self.subTest(fields=fields):
+                self.assertEqual(receipt(fields, 1)["receipt"]["cpu_ns"], 1)
+                self.assertEqual(status(fields)["last"], fields)
+                with self.assertRaises(ValueError):
+                    receipt(fields, 0)
+                with self.assertRaises(ValueError):
+                    status(dict(fields, cpu_ns=0))
+                with self.assertRaises(ValueError):
+                    status(dict(fields, queue_ns=2, total_ns=2))
+                with self.assertRaises(ValueError):
+                    status(fields, completed=1, p95_total_ns=0)
+        with self.assertRaises(ValueError):
+            status({"cpu_ns": 0}, completed=1, verified=1)
 
     def test_receipt_matches_job_and_cannot_supply_client_measurements(self):
         job = {"op": "bytes", "data": "01", "receipt": True}

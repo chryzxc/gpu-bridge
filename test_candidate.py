@@ -81,6 +81,28 @@ class Candidate(unittest.TestCase):
             worker.assert_not_called()
             sender.send.assert_called_once_with(None)
 
+    def test_parent_heartbeats_cannot_refresh_the_spawned_snapshot(self):
+        from copy import deepcopy
+        from lab_guard import Guard, Limits, Sample
+
+        policy = Limits('fixture', 65, .25, 65536, 2 << 30, 4)
+        parent = Guard(policy, opted_in=True)
+        initial = Sample('fixture', 10, 40, 3 << 30)
+        parent.start(initial, 10, policy.budget)
+        parent.check(initial, 10, before_start=True)
+        child = deepcopy(parent)
+
+        parent.check(Sample('fixture', 10.25, 40, 3 << 30), 10.25)
+        self.assertFalse(parent.permits_launch(10.25))
+        self.assertTrue(child.permits_launch(10.25))
+        parent.check(Sample('fixture', 10.375, 40, 3 << 30), 10.375)
+        sender, worker = Mock(), Mock()
+        with patch('candidate.monotonic', return_value=10.375):
+            candidate._child(sender, worker, (), 11, child)
+        worker.assert_not_called()
+        sender.send.assert_called_once_with(None)
+        sender.close.assert_called_once()
+
     def test_failed_release_invalidates_counts_but_drains_other_buffers(self):
         from resident import Search
         from warm_cl import Engine
