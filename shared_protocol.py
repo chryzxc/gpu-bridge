@@ -4,7 +4,7 @@ from binascii import unhexlify
 from types import MappingProxyType
 
 from shared_worker import GPU_TEMP_LIMIT, GPUAllowance
-from warm import ALL_OPS, HISTORY_LIMIT, MAX, OPS, is_shortcut
+from warm import ALL_OPS, HISTORY_LIMIT, MAX, MIN_WARM_SAMPLES, OPS, is_shortcut
 from warm_io import decode_request, parse_object
 
 _MAX_BATCH = 4
@@ -147,14 +147,18 @@ def _fits_remainder(reply, backend, slots, op=None, reason=None):
     """Can the other completions fit after reserving the latest row, if known?"""
     reasons = reply.get("reasons", {}).copy()
     last = reply.get("last") or {}
-    # Sessions retain the engine. Before history can roll over, an explicitly
-    # warm result requires an earlier verification from a different batch.
-    warm = last.get("cold") is False or reason == "qualified"
-    prior = int(warm and slots + 1 < HISTORY_LIMIT)
+    # The first dispatch is cold and does not train the policy. Before the
+    # window rolls over, the first qualified job also needs separate warm
+    # calibration dispatches in its own bucket. A later row cannot train it.
+    complete = slots + int(reason is not None) < HISTORY_LIMIT
+    qualified = complete and (reason == "qualified" or "qualified" in reasons)
+    prior = int(complete and last.get("cold") is False)
+    if qualified:
+        prior = 1 + MIN_WARM_SAMPLES
     if "reasons" in reply:
         if reason is not None:
             reasons[reason] -= 1
-        if sum(reasons.get(key, 0) for key in _VERIFIED_REASONS) < prior:
+        if reasons.get("calibration", 0) < prior:
             return False
         required = sum(reasons.get(key, 0) for key in _CANDIDATE_REASONS)
     else:
@@ -182,12 +186,18 @@ def _fits_remainder(reply, backend, slots, op=None, reason=None):
         if operations[op] < 0:
             return False
     eligible = sum(operations.get(key, 0) for key in OPS)
+    if required > eligible or reasons.get("native-only", 0) > slots - eligible:
+        return False
     # A sum is a candidate operation but has no shortcut.
-    return (
-        required <= eligible
-        and reasons.get("native-only", 0) <= slots - eligible
-        and reasons.get("shortcut", 0) <= eligible - operations.get("sum", 0)
-    )
+    spare = eligible - operations.get("sum", 0) - reasons.get("shortcut", 0)
+    if spare < 0 or not qualified:
+        return spare >= 0
+    # A known qualified last job has already used one slot. Otherwise
+    # reserve a qualified job as well as its same-operation training rows.
+    choices = (op,) if reason == "qualified" else OPS
+    needed = MIN_WARM_SAMPLES + int(reason != "qualified")
+    return any(operations.get(key, 0) >= needed and (key == "sum" or spare >= needed)
+               for key in choices)
 
 
 def _fits_last(reply, backend, slots, last):

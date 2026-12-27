@@ -489,6 +489,40 @@ class Boundaries(unittest.TestCase):
             with self.subTest(last=last, fields=fields), self.assertRaises(ValueError):
                 status(last, **fields)
 
+    def test_qualification_needs_warm_calibrations_before_the_first_win(self):
+        from shared_protocol import checked_reply
+        from warm import HISTORY_LIMIT, MIN_WARM_SAMPLES
+
+        def status(**fields):
+            row = dict(backend="pocl", remaining_s=1, **fields)
+            return checked_reply(b'{"status":true}', json.dumps(row).encode())
+
+        # The cold dispatch is not a training sample. It can be another op.
+        warm = MIN_WARM_SAMPLES
+        first = warm + 2
+        qualified = {"op": "sum", "reason": "qualified"}
+        counts = {"calibration": warm + 1, "qualified": 1}
+        ops = {"diff": 1, "sum": warm + 1}
+        self.assertEqual(status(last=qualified, reasons=counts, operations=ops)["last"], qualified)
+        self.assertEqual(status(last=qualified, completed=first)["completed"], first)
+        self.assertEqual(status(reasons=counts)["reasons"], counts)
+        # A truncated or unspecified window need not show the training rows.
+        for fields in ({}, {"completed": HISTORY_LIMIT}):
+            self.assertEqual(status(last=qualified, verified=1, **fields)["verified"], 1)
+        self.assertEqual(status(reasons={"qualified": HISTORY_LIMIT})["reasons"]["qualified"],
+                         HISTORY_LIMIT)
+        for fields in (
+            dict(last=qualified, completed=first - 1),
+            dict(last=qualified, completed=first, verified=first - 1),
+            dict(reasons={"calibration": warm, "qualified": 2}),
+            dict(last={"reason": "calibration"}, reasons=counts),
+            dict(last=qualified, operations={"diff": warm + 1, "sum": 1}),
+            dict(reasons=counts, operations={"diff": 2, "sum": warm}),
+            dict(reasons={**counts, "shortcut": 1}, operations={"diff": warm + 1, "sum": 2}),
+        ):
+            with self.subTest(fields=fields), self.assertRaises(ValueError):
+                status(**fields)
+
     def test_reuse_after_fallback_needs_a_new_reference_in_a_later_group(self):
         from shared_protocol import checked_reply
 
