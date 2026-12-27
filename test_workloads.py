@@ -73,8 +73,10 @@ class Workloads(unittest.TestCase):
             self.assertEqual(w.route(data, keys, sessions=records, limits=limits,
                                      runtime='driver-v1')['status'], 'native')
             run.assert_not_called()
-            result = w.route(data, keys, sessions=records, **options)
+            with patch('workloads.monotonic', return_value=10):
+                result = w.route(data, keys, sessions=records, **options)
             run.assert_called_once()
+            self.assertEqual(run.call_args.kwargs['deadline'], 14.5)
             self.assertEqual(result['status'], 'verified')
             self.assertAlmostEqual(result['saved_ms'], 10 - result['seconds'] * 1000)
             run.side_effect = TimeoutError()

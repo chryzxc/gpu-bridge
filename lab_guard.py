@@ -26,6 +26,16 @@ def _valid(value):
     return type(value) is int or (type(value) is float and isfinite(value))
 
 
+def within_lab_limits(p):
+    """Common bounds for the Linux adapters, not approval or a device binding."""
+    return (type(p) is Limits and type(p.device) is str and bool(p.device.strip())
+            and type(p.budget) is int and 32768 <= p.budget <= 16 << 20
+            and type(p.reserve) is int and p.reserve >= 2 << 30
+            and _valid(p.ceiling) and 0 < p.ceiling <= 65
+            and _valid(p.max_age) and 0 < p.max_age <= .5
+            and _valid(p.duration) and 0 < p.duration <= 5)
+
+
 class Guard:
     """Caller supplies monotonic seconds, degrees Celsius and byte counts."""
     def __init__(self, limits, *, opted_in=False):
@@ -55,17 +65,28 @@ class Guard:
                       and type(p.budget) is int and type(size) is int
                       and 0 < size <= p.budget <= 16 << 20)
         self._validate(sample, now, size)
+        self._size = size
+        self._prelaunch = False
         self._state = 'running'
         self._start = self._last = now
         self._sample_at = sample.at
 
-    def check(self, sample, now):
+    def check(self, sample, now, *, before_start=False):
         self._require(self._state == 'running')
-        self._validate(sample, now, 0)
+        # Only a running child may already have allocated its buffers.
+        self._validate(sample, now, self._size if before_start else 0)
         self._require(now >= self._last and sample.at >= self._sample_at
                       and now - self._last <= self._policy.max_age
                       and now - self._start < self._policy.duration)
         self._last, self._sample_at = now, sample.at
+        self._prelaunch = before_start is True
+
+    def permits_launch(self, now):
+        """Check the snapshot copied at spawn, not a subsequent parent heartbeat."""
+        return (self._state == 'running' and self._prelaunch
+                and _valid(now) and now >= self._last
+                and now - self._sample_at <= self._policy.max_age
+                and now - self._start < self._policy.duration)
 
     @contextmanager
     def session(self, sample, now, size, cleanup):

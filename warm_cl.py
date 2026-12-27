@@ -54,7 +54,7 @@ class Engine:
             self.closed = True
             try:
                 if self.search is not None:
-                    self.search.clear()
+                    self.search.clear(strict=True)
             finally:
                 try:
                     self._discard_reference()

@@ -1,20 +1,14 @@
 """One bounded session, one supervised child, multiple immutable search batches."""
-from time import monotonic
-
-from candidate import Batch, checkpoint, isolated, native, number, validate
-from lab_guard import Guard, Limits
+from candidate import Batch, _supervision, checkpoint, native, trial_deadline, validate
+from lab_guard import Limits, within_lab_limits
 
 
-def prepare(batches, limits, approved, cancel):
+def prepare(batches, limits, approved, cancel, deadline=None):
     if approved is not True or type(limits) is not Limits:
         raise PermissionError('approved isolated lab required')
-    if not (number(limits.duration) and 0 < limits.duration <= 5
-            and type(limits.budget) is int and 32768 <= limits.budget <= 16 << 20
-            and number(limits.max_age) and 0 < limits.max_age <= .5
-            and number(limits.ceiling) and 0 < limits.ceiling <= 65
-            and type(limits.reserve) is int and limits.reserve >= 2 << 30):
+    if not within_lab_limits(limits):
         raise ValueError('invalid session limits')
-    end = monotonic() + limits.duration
+    end = trial_deadline(limits.duration, deadline)
     checkpoint(end, cancel)
     if type(batches) is not tuple or not 1 <= len(batches) <= 16:
         raise ValueError('expected 1-16 batches')
@@ -50,7 +44,7 @@ def _worker(factory, limits, batches, end):
                     row.append(engine.many(data, keys))
                 rows.append(row)
         finally:
-            engine.clear()
+            engine.clear(strict=True)
         if engine.disabled:
             raise RuntimeError('worker cleanup failed')
         return rows, dict(uploads=engine.uploads, launches=engine.launches)
@@ -68,18 +62,9 @@ def _matches(actual, expected):
 
 
 def run(batches, *, factory, limits, sample, approved=False, cancel=None, deadline=None):
-    end = prepare(batches, limits, approved, cancel)
-    if deadline is not None:
-        end = min(end, deadline)
-    checkpoint(end, cancel)
-    guard = Guard(limits, opted_in=True)
-    with guard.session(sample(), monotonic(), limits.budget, lambda: None):
-        def monitor():
-            guard.check(sample(), monotonic())
-        monitor()
-        result = isolated(_worker, (factory, limits, batches, end), end,
-                          limits.duration, cancel, monitor)
-        monitor()
+    end = prepare(batches, limits, approved, cancel, deadline)
+    with _supervision(limits, sample, end, cancel, approved=approved) as dispatch:
+        result = dispatch(_worker, (factory, limits, batches, end))
     expected = oracle(batches, end, cancel)
     block = _block_size(limits)
     launches = sum(len(range(0, len(data), block)) for batch in batches for data, _ in batch)
@@ -88,5 +73,7 @@ def run(batches, *, factory, limits, sample, approved=False, cancel=None, deadli
             and all(type(n) is int for n in result[1].values())
             and result[1]['launches'] == launches
             and 1 <= result[1]['uploads'] <= launches):
-        return result[0], 'verified', result[1]
+        checkpoint(end, cancel)
+        return expected, 'verified', result[1].copy()
+    checkpoint(end, cancel)
     return expected, 'retry', {}

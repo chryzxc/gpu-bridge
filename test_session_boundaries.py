@@ -438,6 +438,128 @@ class Boundaries(unittest.TestCase):
                 exchange("queue", {"data": "a" * (4 * MAX + 4096)})
             create.assert_not_called()
 
+    def test_worker_start_rechecks_memory_and_stop_after_process_setup(self):
+        from lab_guard import Sample
+
+        slot = "0000:01:00.0"
+        for change, error in (("memory", PermissionError), ("cancel", TimeoutError),
+                              ("timeout", TimeoutError), ("loss", OSError)):
+            with (
+                self.subTest(change=change),
+                patch("shared_worker.monotonic", return_value=1) as clock,
+                patch("shared_worker.resolve") as resolve,
+                patch("shared_worker.mp.get_context") as context,
+            ):
+                worker = Worker("gpu", slot, 4, None, .25)
+                before = worker.budget.remaining()
+                ctx = context.return_value
+                ctx.Pipe.return_value = (Mock(), Mock())
+                proc = ctx.Process.return_value
+                proc.pid = None
+                capacity = (2 << 30) + (8 << 20)
+
+                def sample():
+                    free = capacity
+                    if ctx.Process.called:
+                        if change == "memory":
+                            free -= 1
+                        elif change == "cancel":
+                            worker.cancel()
+                        elif change == "timeout":
+                            clock.return_value = 1.25
+                        else:
+                            raise OSError("lost telemetry")
+                    return Sample(slot, clock.return_value, 40, free)
+
+                resolve.return_value.sample.side_effect = sample
+                with self.assertRaises(error):
+                    worker.start()
+                ctx.Process.assert_called_once()
+                proc.start.assert_not_called()
+                self.assertEqual(worker.starts, 0)
+                self.assertEqual(worker.budget.remaining(), before)
+                self.assertEqual(worker.fault.is_set(), change != "cancel")
+                for pipe in ctx.Pipe.return_value:
+                    pipe.close.assert_called_once()
+
+    def test_startup_budget_includes_lookup_and_pipe_construction(self):
+        from lab_guard import Sample
+
+        for delay in ("lookup", "construction"):
+            with (
+                self.subTest(delay=delay),
+                patch("shared_worker.monotonic", return_value=1) as clock,
+                patch("shared_worker.resolve") as resolve,
+                patch("shared_worker.mp.get_context") as context,
+            ):
+                slot = "0000:01:00.0"
+                worker = Worker("gpu", slot, 4, None, .25)
+                ctx = context.return_value
+                ctx.Pipe.return_value = (Mock(), Mock())
+                ctx.Process.return_value.pid = None
+                binding = Mock()
+                binding.sample.return_value = Sample(slot, 1, 40, 4 << 30)
+
+                def lookup(address):
+                    if delay == "lookup":
+                        clock.return_value = 1.25
+                    return binding
+
+                def construct(**kwargs):
+                    clock.return_value = 1.25
+                    return ctx.Process.return_value
+
+                resolve.side_effect = lookup
+                ctx.Process.side_effect = construct
+                with self.assertRaises(TimeoutError):
+                    worker.start()
+                ctx.Process.return_value.start.assert_not_called()
+                if delay == "lookup":
+                    binding.sample.assert_not_called()
+                    ctx.Pipe.assert_not_called()
+                else:
+                    ctx.Process.assert_called_once()
+                    for pipe in ctx.Pipe.return_value:
+                        pipe.close.assert_called_once()
+
+    def test_delayed_shared_child_skips_backend_at_startup_deadline(self):
+        from lab_guard import Guard, Limits, Sample
+        from shared_worker import _start_child
+
+        target = Mock()
+        slot = ("0000:01:00.0", 1234)
+        limits = Limits(slot[0], 65, .5, 8 << 20, 2 << 30, 4)
+        guard = Guard(limits, opted_in=True)
+        sample = Sample(slot[0], 1.5, 40, 4 << 30)
+        guard.start(sample, 1.5, limits.budget)
+        guard.check(sample, 1.5, before_start=True)
+        with patch("shared_worker.monotonic", return_value=2) as clock:
+            for now, end, snapshot in ((2, 2, guard), (2.01, 3, guard), (2, 3, None)):
+                with self.subTest(now=now, end=end, snapshot=snapshot):
+                    pipe = Mock()
+                    clock.return_value = now
+                    _start_child(target, pipe, "gpu", slot, end, snapshot)
+                    target.assert_not_called()
+                    pipe.close.assert_called_once()
+            early = Mock()
+            _start_child(target, early, "gpu", slot, 3, guard)
+            target.assert_called_once_with(early, "gpu", slot)
+
+    def test_worker_construction_failure_closes_both_pipes(self):
+        with (
+            patch("shared_worker.monotonic", return_value=1),
+            patch("shared_worker.mp.get_context") as context,
+        ):
+            worker = Worker("pocl", None, 4, None, 1)
+            ctx = context.return_value
+            ctx.Pipe.return_value = (Mock(), Mock())
+            ctx.Process.side_effect = OSError("child setup")
+            with self.assertRaisesRegex(OSError, "child setup"):
+                worker.start()
+            self.assertTrue(worker.fault.is_set())
+            for pipe in ctx.Pipe.return_value:
+                pipe.close.assert_called_once()
+
     def worker(self):
         worker = Worker("gpu", None, monotonic() + 4, None, 2)
         worker.process = Mock(pid=1)

@@ -3,6 +3,7 @@ import multiprocessing as mp
 import random
 from contextlib import contextmanager
 from dataclasses import dataclass
+from functools import partial
 from math import isfinite
 from statistics import median
 from time import monotonic
@@ -161,11 +162,15 @@ def _batch(data, keys):
     try:
         return engine.many(data, keys)
     finally:
-        engine.clear()
+        engine.clear(strict=True)
 
 
-def _child(sender, fn, args):
+def _child(sender, fn, args, cutoff, guard=None):
     try:
+        # Spawn can outlast the deadline or the parent's last prelaunch sample.
+        now = monotonic()
+        if now >= cutoff or (guard is not None and not guard.permits_launch(now)):
+            raise TimeoutError('worker launch expired')
         sender.send(fn(*args))
     except Exception:
         sender.send(None)
@@ -173,13 +178,24 @@ def _child(sender, fn, args):
         sender.close()
 
 
-def isolated(fn, args, end, limit, cancel=None, heartbeat=None):
-    ctx = mp.get_context('spawn')
+def isolated(fn, args, end, limit, cancel=None, heartbeat=None, *, guard=None):
     checkpoint(end, cancel)
     cutoff = min(end, monotonic() + limit)
+    ctx = mp.get_context('spawn')
     receive, send = ctx.Pipe(False)
-    child = ctx.Process(target=_child, args=(send, fn, args))
+    child = None
     try:
+        child = ctx.Process(target=_child, args=(send, fn, args, cutoff, guard))
+        checkpoint(end, cancel)
+        if monotonic() >= cutoff:
+            return None
+        if guard is not None:
+            # spawn copies the updated guard on start, not at construction.
+            heartbeat(before_start=True)
+        # Process setup and a final sensor read can each consume the budget.
+        checkpoint(end, cancel)
+        if monotonic() >= cutoff:
+            return None
         child.start()
         send.close()
         received = False
@@ -187,6 +203,7 @@ def isolated(fn, args, end, limit, cancel=None, heartbeat=None):
             checkpoint(end, cancel)
             if heartbeat:
                 heartbeat()
+                checkpoint(end, cancel)
             remaining = cutoff - monotonic()
             if remaining <= 0:
                 return None
@@ -205,14 +222,40 @@ def isolated(fn, args, end, limit, cancel=None, heartbeat=None):
     finally:
         receive.close()
         send.close()
-        if child.pid is not None:
-            child.join(0.05)
-            if child.is_alive():
-                child.kill()
+        if child is not None:
+            if child.pid is not None:
+                if child.is_alive():
+                    child.kill()
                 child.join(1)
-            if child.is_alive():
-                raise RuntimeError('worker did not stop')
-        child.close()
+                if child.is_alive():
+                    raise RuntimeError('worker did not stop')
+            child.close()
+
+
+@contextmanager
+def _supervision(limits, read_sample, end, cancel, *, approved):
+    """One guarded launch. All reads and the final check share the caller's deadline."""
+    from lab_guard import Guard
+
+    if approved is not True:
+        raise PermissionError('explicit lab approval required')
+
+    def sample():
+        checkpoint(end, cancel)
+        value = read_sample()
+        checkpoint(end, cancel)
+        return value
+
+    guard = Guard(limits, opted_in=True)
+
+    def monitor(*, before_start=False):
+        guard.check(sample(), monotonic(), before_start=before_start)
+
+    with guard.session(sample(), monotonic(), limits.budget, lambda: None):
+        yield partial(isolated, end=end, limit=limits.duration, cancel=cancel,
+                      heartbeat=monitor, guard=guard)
+        monitor()
+        checkpoint(end, cancel)
 
 
 def execute(data, keys, *, profile=None, psi=None, age=None, trial_mode=False,
@@ -230,10 +273,15 @@ def execute(data, keys, *, profile=None, psi=None, age=None, trial_mode=False,
 
         return native(data, keys, end, cancel), 'native'
     result = isolated(worker, (data, keys), end, worker_limit, cancel, heartbeat)
+    return _verify(result, data, keys, end, cancel)
+
+
+def _verify(result, data, keys, end, cancel):
     expected = native(data, keys, end, cancel)
-    if type(result) is list and all(type(v) is int for v in result) and result == expected:
-        return result, 'verified'
-    return expected, 'retry'
+    verified = (type(result) is list and len(result) == len(expected)
+                and all(type(v) is int for v in result) and result == expected)
+    checkpoint(end, cancel)
+    return expected, 'verified' if verified else 'retry'
 
 
 def peak_rss_kib():
@@ -264,14 +312,14 @@ def _measure(path):
             tick = monotonic()
             keys = tuple(data[j:j+8+i%7] for j in range(i, len(data), 131072))
             if path == 'cold':
-                engine.clear()
+                engine.clear(strict=True)
             actual = engine.many(data, keys) if engine else native(data, keys)
             samples.append((monotonic() - tick) * 1000)
             rows.append(actual)
         current = (engine.uploads, engine.transfers, engine.moved) if engine else (0, 0, 0)
     finally:
         if engine:
-            engine.clear()
+            engine.clear(strict=True)
     elapsed = monotonic() - start
     metrics = dict(zip(('uploads', 'transfers', 'bytes'), (a-b for a, b in zip(current, previous))))
     metrics.update(median_ms=median(samples), p95_ms=sorted(samples)[18],
@@ -303,26 +351,34 @@ def _bound(factory, identity, budget, data, keys):
         try:
             return engine.many(data, keys)
         finally:
-            engine.clear()
+            engine.clear(strict=True)
 
 
-def lab_trial(data, keys, *, factory, limits, read_sample, approved=False, cancel=None):
-    """Single supervised trial. Requires a trusted adapter and independent approval."""
-    from functools import partial
-    from lab_guard import Guard
+def trial_deadline(duration, deadline=None):
+    if not number(duration) or duration <= 0 or (deadline is not None and not number(deadline)):
+        raise ValueError('invalid trial deadline')
+    end = monotonic() + duration
+    return end if deadline is None else min(end, deadline)
+
+
+def prepare_trial(data, keys, limits, approved, deadline):
+    """Apply the same single-trial bounds before Linux lookup and direct use."""
+    from lab_guard import Limits, within_lab_limits
+
+    if approved is not True or type(limits) is not Limits:
+        raise PermissionError('approved isolated lab required')
     validate(data, keys)
-    if cancel is not None and cancel.is_set():
-        raise InterruptedError('cancelled')
-    if approved is not True:
-        raise PermissionError('explicit lab approval required')
-    guard = Guard(limits, opted_in=True)
-    with guard.session(read_sample(), monotonic(), limits.budget, lambda: None):
-        def monitor():
-            guard.check(read_sample(), monotonic())
-        monitor()
-        outcome = execute(data, keys, trial_mode=True, cancel=cancel,
-                          worker=partial(_bound, factory, limits.device, limits.budget),
-                          worker_limit=limits.duration, timeout=limits.duration,
-                          heartbeat=monitor)
-        monitor()
-        return outcome
+    if not 0 < len(data) <= 1 << 20:
+        raise ValueError('invalid trial size')
+    if not within_lab_limits(limits) or limits.duration >= 5:
+        raise ValueError('invalid single-trial limits')
+    return trial_deadline(limits.duration, deadline)
+
+
+def lab_trial(data, keys, *, factory, limits, read_sample, approved=False, cancel=None, deadline=None):
+    """Single supervised trial. Requires a trusted adapter and independent approval."""
+    end = prepare_trial(data, keys, limits, approved, deadline)
+    worker = partial(_bound, factory, limits.device, limits.budget)
+    with _supervision(limits, read_sample, end, cancel, approved=approved) as dispatch:
+        result = dispatch(worker, (data, keys))
+        return _verify(result, data, keys, end, cancel)

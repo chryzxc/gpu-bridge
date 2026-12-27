@@ -35,6 +35,26 @@ class GuardTests(unittest.TestCase):
             with self.assertRaises(PermissionError):
                 guard.start(self.sample, 10, 4096)
 
+    def test_prelaunch_rechecks_allocation_not_just_reserve(self):
+        guard = Guard(self.policy, opted_in=True)
+        guard.start(self.sample, 10, 4096)
+        guard.check(replace(self.sample, free=5120), 10, before_start=True)
+        with self.assertRaises(PermissionError):
+            guard.check(replace(self.sample, free=5119), 10, before_start=True)
+        with self.assertRaises(PermissionError):
+            guard.check(self.sample, 10)
+
+    def test_spawn_requires_a_recent_prelaunch_read_not_a_heartbeat(self):
+        guard = Guard(self.policy, opted_in=True)
+        guard.start(self.sample, 10, 4096)
+        self.assertFalse(guard.permits_launch(10))
+        guard.check(replace(self.sample, at=11), 11.5, before_start=True)
+        self.assertFalse(guard.permits_launch(11))
+        self.assertTrue(guard.permits_launch(13))
+        self.assertFalse(guard.permits_launch(13.01))
+        guard.check(replace(self.sample, at=13, free=1024), 13.25)
+        self.assertFalse(guard.permits_launch(13.25))
+
     def test_cleanup_on_abort(self):
         calls = []
         guard = Guard(self.policy, opted_in=True)

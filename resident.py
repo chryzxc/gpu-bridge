@@ -96,12 +96,17 @@ class Search:
         self.used -= size
         buf.release()
 
-    def clear(self):
+    def clear(self, *, strict=False):
+        failure = None
         while self.cache:
             try:
                 self._drop()
-            except self.device.errors:
+            except self.device.errors as exc:
                 self.disabled = True
+                failure = exc
+        # Drain all entries before invalidating an otherwise successful trial.
+        if strict and failure is not None:
+            raise RuntimeError('buffer release failed') from failure
 
     def _resident(self, view, scratch):
         key = sha256(view).digest()

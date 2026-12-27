@@ -10,6 +10,15 @@ from telemetry import PCI, _counter, resolve
 from warm import MAX
 
 
+def _start_child(target, pipe, backend, slot, deadline, guard):
+    # The spawned copy contains the final prelaunch check, not later heartbeats.
+    now = monotonic()
+    if now >= deadline or (backend == "gpu" and (guard is None or not guard.permits_launch(now))):
+        pipe.close()
+        return
+    target(pipe, backend, slot)
+
+
 def child(pipe, backend, slot):
     from warm_cl import Engine
 
@@ -80,7 +89,7 @@ class Worker:
     def __init__(self, backend, slot, end, target, timeout):
         self.backend, self.slot, self.end = backend, slot, end
         self.target, self.timeout = target, timeout
-        self.process = self.watch = self.timer = None
+        self.process = self.pipe = self.watch = self.timer = None
         self.deadline = end
         self.stopped = Event()
         self.cancelled = Event()
@@ -192,34 +201,45 @@ class Worker:
         raise TimeoutError("session deadline or telemetry fault")
 
     def start(self):
-        self.check(before_sample=True)
-        ctx = mp.get_context("spawn")
-        slot = None
-        if self.backend == "gpu":
-            binding = resolve(self.slot)
-            slot = (self.slot, binding.provider.vendor)
-            guard = Guard(
-                Limits(self.slot, 65, 0.5, 8 << 20, 2 << 30, 4), opted_in=True
-            )
-            sample = binding.sample()
-            guard.start(sample, monotonic(), 8 << 20)
-            self.temp, self.sample_at = sample.temp, sample.at
-            self.watch = Thread(
-                target=self._monitor, args=(guard, binding), daemon=True
-            )
-        if monotonic() >= self.end:
-            raise TimeoutError()
-        self.pipe, other = ctx.Pipe()
-        self.process = ctx.Process(
-            target=self.target, args=(other, self.backend, slot), daemon=True
-        )
         deadline = min(self.end, monotonic() + self.timeout)
         self.deadline = deadline
+        other = None
         try:
+            self.check(before_sample=True)
+            ctx = mp.get_context("spawn")
+            self.check(before_sample=True)
+            slot = guard = None
+            if self.backend == "gpu":
+                binding = resolve(self.slot)
+                self.check(before_sample=True)
+                slot = (self.slot, binding.provider.vendor)
+                limits = Limits(self.slot, 65, 0.5, 8 << 20, 2 << 30, 4)
+                guard = Guard(limits, opted_in=True)
+                sample = binding.sample()
+                guard.start(sample, monotonic(), limits.budget)
+                self.temp, self.sample_at = sample.temp, sample.at
+                self.watch = Thread(
+                    target=self._monitor, args=(guard, binding), daemon=True
+                )
+            self.check()
+            self.pipe, other = ctx.Pipe()
+            self.process = ctx.Process(
+                target=_start_child,
+                args=(self.target, other, self.backend, slot, deadline, guard),
+                daemon=True,
+            )
             with self.gate:
                 self.check()
+                if self.backend == "gpu":
+                    # Setup can consume the spare memory or the startup budget.
+                    # Leave the state lock free for cancellation during the read.
+                    sample = binding.sample()
+                    guard.check(sample, monotonic(), before_start=True)
+                    self.temp, self.sample_at = sample.temp, sample.at
+                    self.check()
                 self.process.start()
                 other.close()
+                other = None
                 self.starts += 1
             self.check()
             self.timer = Thread(target=self._deadline, daemon=True)
@@ -235,7 +255,8 @@ class Worker:
             self.close()
             raise
         finally:
-            other.close()
+            if other is not None:
+                other.close()
 
     def run(self, jobs):
         if self.fault.is_set() or self.stopped.is_set() or monotonic() >= self.end:
@@ -253,9 +274,9 @@ class Worker:
 
     def close(self):
         proc = self.process
-        if proc is None or self.stopped.is_set():
+        if self.pipe is None or self.stopped.is_set():
             return
-        if proc.pid is not None:
+        if proc is not None and proc.pid is not None:
             if (
                 proc.is_alive()
                 and not self.fault.is_set()

@@ -2,7 +2,7 @@ import random
 import time
 import unittest
 from threading import Event, Timer
-from unittest.mock import mock_open, patch
+from unittest.mock import Mock, mock_open, patch
 
 import candidate
 from candidate import Batch, Profile, execute, native, prefer_device, trial
@@ -29,6 +29,94 @@ def exit_after_result(data, keys):
 
 
 class Candidate(unittest.TestCase):
+    def test_setup_can_consume_worker_budget_without_spawning(self):
+        with patch('candidate.mp.get_context') as context, patch('candidate.monotonic', return_value=10) as clock:
+            ctx = context.return_value
+            ctx.Pipe.return_value = (Mock(), Mock())
+            child = Mock(pid=None)
+
+            def setup(**kwargs):
+                clock.return_value = 11
+                return child
+
+            ctx.Process.side_effect = setup
+            self.assertEqual(execute(b'aaa', (b'aa',), trial_mode=True,
+                                     worker_limit=1, timeout=3), ([2], 'retry'))
+            child.start.assert_not_called()
+            child.close.assert_called_once()
+            for pipe in ctx.Pipe.return_value:
+                pipe.close.assert_called_once()
+
+    def test_delayed_child_does_not_enter_worker(self):
+        sender, worker = Mock(), Mock()
+        with patch('candidate.monotonic', return_value=11):
+            candidate._child(sender, worker, (), 11)
+        worker.assert_not_called()
+        sender.send.assert_called_once_with(None)
+        sender.close.assert_called_once()
+
+    def test_spawn_can_outlive_the_prelaunch_read_before_deadline(self):
+        from lab_guard import Limits, Sample
+
+        policy = Limits('fixture', 65, .25, 65536, 2 << 30, 4)
+        with (patch('candidate.mp.get_context') as context,
+              patch('candidate.monotonic', return_value=10) as clock):
+            ctx = context.return_value
+            receiver, sender, worker = Mock(), Mock(), Mock()
+            ctx.Pipe.return_value = (receiver, sender)
+            child = ctx.Process.return_value
+            child.pid = None
+
+            def slow_spawn():
+                # Simulate child entry before the parent can refresh the guard.
+                clock.return_value = 10.3
+                spec = ctx.Process.call_args.kwargs
+                spec['target'](*spec['args'])
+                raise OSError('stop after entry')
+
+            child.start.side_effect = slow_spawn
+            with (patch('candidate._bound', worker), self.assertRaisesRegex(OSError, 'stop after entry')):
+                candidate.lab_trial(b'a', (b'a',), factory=None, limits=policy, approved=True,
+                                    read_sample=lambda: Sample('fixture', 10, 40, 3 << 30))
+            worker.assert_not_called()
+            sender.send.assert_called_once_with(None)
+
+    def test_failed_release_invalidates_counts_but_drains_other_buffers(self):
+        from resident import Search
+        from warm_cl import Engine
+        for warm in (False, True):
+            with self.subTest(warm=warm):
+                device = Mock(errors=(RuntimeError,))
+                search = Search(device)
+                first, second = Mock(), Mock()
+                first.release.side_effect = RuntimeError('lost buffer')
+                search.cache.update({b'a': (first, 1), b'b': (second, 1)})
+                search.used = 2
+                search.many = Mock(return_value=[1])
+                if warm:
+                    engine = Engine(device)
+                    engine.search = search
+                    with self.assertRaises(RuntimeError):
+                        engine.close()
+                    device.queue.finish.assert_called_once()
+                else:
+                    with (patch('candidate.PoCL'), patch('candidate.Batch', return_value=search),
+                          self.assertRaises(RuntimeError)):
+                        candidate._batch(b'a', (b'a',))
+                    search.many.assert_called_once()
+                first.release.assert_called_once()
+                second.release.assert_called_once()
+                self.assertTrue(search.disabled)
+                self.assertEqual(search.used, 0)
+
+    def test_verified_search_owns_its_counts(self):
+        counts = [2]
+        with patch('candidate.isolated', return_value=counts):
+            result, status = execute(b'aaa', (b'aa',), trial_mode=True)
+        self.assertEqual((result, status), ([2], 'verified'))
+        result.clear()
+        self.assertEqual(counts, [2])
+
     def test_abnormal_shutdown_discards_matching_result(self):
         result = execute(b'aaa', (b'aa',), trial_mode=True, worker=exit_after_result)
         self.assertEqual(result, ([2], 'retry'))
@@ -127,11 +215,26 @@ class FixtureDevice(PoCL):
 
 
 class Rehearsal(unittest.TestCase):
+    def test_direct_trial_rejects_unsafe_policy_and_unbounded_input_before_reading(self):
+        from dataclasses import replace
+        from lab_guard import Limits
+
+        policy = Limits('fixture', 65, .5, 65536, 2 << 30, 4)
+        sample = Mock()
+        with patch('candidate.isolated') as dispatch:
+            for limits, size in ((replace(policy, duration=5), 1), (replace(policy, reserve=64), 1),
+                                 (policy, 0), (policy, (1 << 20) + 1)):
+                with self.subTest(policy=limits, size=size), self.assertRaises(ValueError):
+                    candidate.lab_trial(b'a' * size, (b'a',), factory=FixtureDevice,
+                                        limits=limits, read_sample=sample, approved=True)
+            sample.assert_not_called()
+            dispatch.assert_not_called()
+
     def test_supervision(self):
         from candidate import lab_trial
         from lab_guard import Limits, Sample
-        args = dict(factory=FixtureDevice, limits=Limits('fixture', 60, 2, 65536, 64, 20),
-                    read_sample=lambda: Sample('fixture', time.monotonic(), 30, 131072))
+        args = dict(factory=FixtureDevice, limits=Limits('fixture', 60, .5, 65536, 2 << 30, 4),
+                    read_sample=lambda: Sample('fixture', time.monotonic(), 30, 3 << 30))
         with self.assertRaises(PermissionError):
             lab_trial(b'abc', (b'abc',), **args)
         self.assertEqual(lab_trial(b'abcabc', (b'abc',), approved=True, **args),

@@ -17,7 +17,7 @@ class Lab(unittest.TestCase):
         def sample():
             return Sample(limits.device, monotonic(), 30, 4 << 30)
 
-        with patch("warm_lab.isolated", return_value=[row, row]):
+        with patch("candidate.isolated", return_value=[row, row]):
             results, status = run(
                 ((job,), (job,)), limits=limits, approved=True, factory=cpu, sample=sample
             )
@@ -36,7 +36,7 @@ class Lab(unittest.TestCase):
 
         with self.assertRaises(PermissionError):
             run(jobs, limits=limits)
-        with patch("warm_lab.isolated") as child:
+        with patch("candidate.isolated") as child:
             with self.assertRaises(PermissionError):
                 run(
                     jobs,

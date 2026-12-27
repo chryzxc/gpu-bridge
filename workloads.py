@@ -9,7 +9,7 @@ from statistics import median
 from time import monotonic, sleep
 
 from candidate import native, number, validate, workload_id
-from lab_guard import Limits
+from lab_guard import within_lab_limits
 from warm_io import decode_request
 
 
@@ -81,12 +81,7 @@ def baseline(case, sessions):
 
 
 def safe(p):
-    return (type(p) is Limits and type(p.device) is str and bool(p.device)
-            and type(p.budget) is int and 32768 <= p.budget <= 16 << 20
-            and type(p.reserve) is int and p.reserve >= 2 << 30
-            and number(p.ceiling) and 0 < p.ceiling <= 65
-            and number(p.max_age) and 0 < p.max_age <= .5
-            and number(p.duration) and 0 < p.duration <= 3.8)
+    return within_lab_limits(p) and p.duration <= 3.8
 
 
 def route(data, keys, *, approved=False, limits=None, runtime=None, sessions=(), cancel=None):
@@ -103,7 +98,7 @@ def route(data, keys, *, approved=False, limits=None, runtime=None, sessions=(),
     if reference is not None and monotonic() + limits.duration < end:
         try:
             from lab_linux import run
-            counts, outcome = run(data, keys, limits=limits, approved=True, cancel=cancel)
+            counts, outcome = run(data, keys, limits=limits, approved=True, cancel=cancel, deadline=end)
             if outcome == 'verified':
                 status, reason = 'verified', 'qualified'
             elif outcome in ('native', 'retry'):

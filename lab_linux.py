@@ -1,11 +1,9 @@
 """Opt-in Linux lab only. Importing this module does not touch a device."""
 from contextlib import contextmanager
 from functools import partial
-from time import monotonic
 from types import SimpleNamespace
 
-from candidate import lab_trial, native, number, validate
-from lab_guard import Limits
+from candidate import checkpoint, lab_trial, native, prepare_trial
 from telemetry import DEFAULTS, _slot, resolve
 
 
@@ -52,51 +50,43 @@ def _bind(slot, *, vendor):
         queue.finish()
 
 
-def run(data, keys, *, limits, approved=False, cancel=None, providers=DEFAULTS):
-    if approved is not True or type(limits) is not Limits:
-        raise PermissionError('approved isolated lab required')
-    validate(data, keys)
-    if not 0 < len(data) <= 1 << 20 or type(limits.budget) is not int or limits.budget < 32768:
-        raise ValueError('invalid trial size')
-    if cancel is not None and cancel.is_set():
-        raise InterruptedError('cancelled')
+def _initial(limits, providers, end, cancel):
     _slot(limits.device)
-    if not number(limits.duration) or limits.duration <= 0:
-        raise ValueError('invalid duration')
-    end = monotonic() + limits.duration
+    checkpoint(end, cancel)
     try:
         binding = resolve(limits.device, providers=providers)
-        initial = binding.sample()
     except (OSError, ImportError, ValueError):
-        # No trustworthy monitor: never start a worker. Later failures must
-        # propagate through the supervisor rather than switching providers.
+        return None
+    checkpoint(end, cancel)
+    try:
+        first = [binding.sample()]
+    except (OSError, ImportError, ValueError):
+        return None
+    checkpoint(end, cancel)
+
+    def sample():
+        return first.pop() if first else binding.sample()
+
+    return partial(_bind, vendor=binding.provider.vendor), sample
+
+
+def run(data, keys, *, limits, approved=False, cancel=None, providers=DEFAULTS, deadline=None):
+    end = prepare_trial(data, keys, limits, approved, deadline)
+    initial = _initial(limits, providers, end, cancel)
+    if initial is None:
         return native(data, keys, end, cancel), 'native'
-
-    first = iter((initial,))
-
-    def read_sample():
-        sample = next(first, None)
-        return binding.sample() if sample is None else sample
-
-    factory = partial(_bind, vendor=binding.provider.vendor)
-    return lab_trial(data, keys, factory=factory, limits=limits, approved=True,
-                     read_sample=read_sample, cancel=cancel)
+    factory, sample = initial
+    return lab_trial(data, keys, factory=factory, limits=limits, approved=approved,
+                     read_sample=sample, cancel=cancel, deadline=end)
 
 
 def run_batches(batches, *, limits, approved=False, cancel=None, providers=DEFAULTS):
     """Disposable lab only; not part of the single-call local smoke check."""
     from search_session import oracle, prepare, run as session
     end = prepare(batches, limits, approved, cancel)
-    _slot(limits.device)
-    try:
-        binding = resolve(limits.device, providers=providers)
-        initial = binding.sample()
-    except (OSError, ImportError, ValueError):
+    initial = _initial(limits, providers, end, cancel)
+    if initial is None:
         return oracle(batches, end, cancel), 'native', {}
-    first = [initial]
-
-    def sample():
-        return first.pop() if first else binding.sample()
-
-    return session(batches, factory=partial(_bind, vendor=binding.provider.vendor),
-                   limits=limits, sample=sample, approved=approved, cancel=cancel, deadline=end)
+    factory, sample = initial
+    return session(batches, factory=factory, limits=limits, sample=sample,
+                   approved=approved, cancel=cancel, deadline=end)

@@ -11,7 +11,7 @@ import telemetry as tm
 
 SLOT = '0000:12:01.0'
 OTHER = '0000:12:02.0'
-LIMITS = Limits(SLOT, 80, 1, 32768, 1024, 5)
+LIMITS = Limits(SLOT, 65, .5, 32768, 2 << 30, 4)
 
 
 class Adapters(unittest.TestCase):
@@ -129,13 +129,17 @@ class Adapters(unittest.TestCase):
             self.assertEqual(lab.run(b'aa', (b'a',), approved=True, limits=LIMITS), ([2], 'native'))
             trial.assert_not_called()
 
-    def test_loss_after_start_stops_instead_of_rebinding(self):
+    def test_prelaunch_loss_stops_instead_of_rebinding(self):
         bound = tm.resolve(SLOT, self.root, (self.source,))
-        self.read.side_effect = [self.read.return_value, OSError('lost')]
-        with patch.object(lab, 'resolve', return_value=bound), patch('candidate.execute') as compute:
-            with self.assertRaises(OSError):
+        self.read.side_effect = [tm.Reading(SLOT, 4 << 30, 3 << 30, 42000), OSError('lost')]
+        with patch.object(lab, 'resolve', return_value=bound) as resolve, patch('candidate.mp.get_context') as context:
+            ctx = context.return_value
+            ctx.Pipe.return_value = (Mock(), Mock())
+            ctx.Process.return_value.pid = None
+            with self.assertRaisesRegex(OSError, 'lost'):
                 lab.run(b'aa', (b'a',), approved=True, limits=LIMITS)
-            compute.assert_not_called()
+            resolve.assert_called_once()
+            ctx.Process.return_value.start.assert_not_called()
 
     def test_missing_optional_library_does_not_start_worker(self):
         self.vendor.write_text('0x10de')

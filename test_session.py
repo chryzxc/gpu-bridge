@@ -48,20 +48,35 @@ class Sessions(unittest.TestCase):
         for uploads, launches, status in ((4, 3, 'retry'), (2, 2, 'retry'),
                                           (3, 4, 'retry'), (3, 3, 'verified')):
             stats = {'uploads': uploads, 'launches': launches}
-            with self.subTest(stats=stats), patch('search_session.isolated', return_value=(rows, stats)):
+            with self.subTest(stats=stats), patch('candidate.isolated', return_value=(rows, stats)):
                 result = run(batches, factory=cpu, limits=LIMITS, approved=True,
                              sample=lambda: Sample(LIMITS.device, monotonic(), 30, 4 << 30))
                 self.assertEqual(result, (rows, status, stats if status == 'verified' else {}))
 
+    def test_verified_batches_own_counts_and_counters(self):
+        from search_session import run
+        row = [[3, 0]]
+        counters = {'uploads': 1, 'launches': 2}
+        with patch('candidate.isolated', return_value=([row, row], counters)):
+            rows, status, stats = run((JOBS[:1], JOBS[:1]), factory=cpu, limits=LIMITS,
+                                      approved=True, sample=lambda: Sample(
+                                          LIMITS.device, monotonic(), 30, 4 << 30))
+        self.assertEqual((status, stats), ('verified', counters))
+        rows[0][0].clear()
+        stats.clear()
+        self.assertEqual(rows[1], [[3, 0]])
+        self.assertEqual(row, [[3, 0]])
+        self.assertEqual(counters, {'uploads': 1, 'launches': 2})
+
     def test_wrong_result_discards_whole_session(self):
         from search_session import run
         bad = ([[[3, 0], [2]], [[5]]], {'uploads': 2, 'launches': 3})
-        with patch('search_session.isolated', return_value=bad):
+        with patch('candidate.isolated', return_value=bad):
             result = run((JOBS[:2], JOBS[2:]), factory=cpu, limits=LIMITS,
                          approved=True, sample=lambda: Sample(
                              LIMITS.device, monotonic(), 30, 4 << 30))
         self.assertEqual(result, ([[[3, 0], [2]], [[4]]], 'retry', {}))
-        with patch('search_session.isolated', return_value=([[[True]]], bad[1])):
+        with patch('candidate.isolated', return_value=([[[True]]], bad[1])):
             result = run((((b'a', (b'a',)),),), factory=cpu, limits=LIMITS,
                          approved=True, sample=lambda: Sample(
                              LIMITS.device, monotonic(), 30, 4 << 30))

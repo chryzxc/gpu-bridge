@@ -17,8 +17,9 @@ Linux trial dependencies and limits (32 KiB–16 MiB buffer budget, at most 65 C
 0.5 s telemetry age and 5 s duration, at least 2 GiB reserve). Allow time for CPU
 verification within the deadline. Missing initial monitoring returns `native`;
 invalid worker results return `retry` with the entire CPU answer, not another
-device attempt. Only `verified` includes counters. Guard, cancellation and
-deadline exceptions abort the session. Never promote a CPU rehearsal to GPU evidence.
+device attempt. Only `verified` includes counters. Even on a match, callers get
+independent native count lists and a copy of the counters. Guard, cancellation
+and deadline exceptions abort the session. Never promote a CPU rehearsal to GPU evidence.
 
 ## CLI protocol
 
