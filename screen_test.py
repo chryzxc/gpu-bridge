@@ -30,7 +30,7 @@ class SearchScreen(unittest.TestCase):
                     ['node', 'session_screen.cjs', path], cwd=root, timeout=40)
                 status = exchange(path, {'status': True})
                 self.assertEqual(status['backend'], 'native')
-                self.assertEqual(status['operations'], {'search': 3 * (30 + 1)})
+                self.assertEqual(status['operations'], {'search': 2 * 3 * (32 + 1)})
                 self.assertFalse(status['failed'])
                 self.assertEqual(status['fallbacks'], 0)
                 self.assertEqual(status['launches'], 0)
@@ -41,17 +41,24 @@ class SearchScreen(unittest.TestCase):
         self.assertEqual([case['bytes'] for case in cases], [65536, 262144, 1048576])
         for case in cases:
             rows = case['rounds']
-            self.assertEqual(len(rows), 30)
+            self.assertEqual(len(rows), 32)
             for row in rows:
-                self.assertEqual(set(row), {'node', 'session', 'cli'})
+                self.assertEqual(set(row), {'node', 'session', 'binary', 'cli'})
                 self.assertTrue(all(isfinite(ms) and ms > 0 for ms in row.values()))
             report = {'bytes': case['bytes'], 'rounds': len(rows)}
-            for mode in ('node', 'session', 'cli'):
+            for mode in ('node', 'session', 'binary', 'cli'):
                 times = sorted(row[mode] for row in rows)
-                report[mode] = {'median_ms': median(times), 'p95_ms': times[28]}
-            for other in ('node', 'cli'):
-                report['session_faster_than_' + other] = sum(
-                    row['session'] < row[other] for row in rows)
+                report[mode] = {'median_ms': median(times), 'p95_ms': times[30]}
+            for mode in ('session', 'binary'):
+                for other in ('node', 'cli', 'session'):
+                    if mode != other:
+                        report[mode + '_faster_than_' + other] = sum(
+                            row[mode] < row[other] for row in rows)
+            self.assertEqual(sum(list(r).index('binary') < list(r).index('session')
+                                 for r in rows), 16)
+            for mode in ('node', 'session', 'binary', 'cli'):
+                self.assertEqual(sorted(list(r).index(mode) for r in rows),
+                                 sorted(list(range(4)) * 8))
             print('SESSION_SCREEN', json.dumps(report), flush=True)
         print('SESSION_SETUP', json.dumps({'startup_ms': startup_ms,
                                            'searches': status['completed']}), flush=True)

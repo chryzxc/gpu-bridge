@@ -55,16 +55,24 @@ function decode(frame, bytes, keys) {
   return line === spaced || line === compact ? counts : null;
 }
 
-function header(bytes, keys) {
-  const prefix = Buffer.alloc(9);
-  prefix.write('\0GB1');
-  prefix.writeUInt32BE(bytes, 4);
-  prefix[8] = keys.length;
-  return Buffer.concat([prefix, ...keys.flatMap(key => [Buffer.from([key.length]), key])]);
+function binarySnapshot(data, keys) {
+  // One owned frame doubles as the immutable fallback snapshot.
+  const offset = 9 + keys.reduce((size, key) => size + 1 + key.length, 0);
+  const frame = Buffer.alloc(offset + data.length);
+  frame.write('\0GB1');
+  frame.writeUInt32BE(data.length, 4);
+  frame[8] = keys.length;
+  let pos = 9;
+  for (const key of keys) {
+    frame[pos++] = key.length;
+    pos += key.copy(frame, pos);
+  }
+  frame.set(data, offset);
+  return {frame, snapshot: frame.subarray(offset)};
 }
 
-function exchange(path, data, keys, binary) {
-  const frame = binary ? header(data.length, keys) : JSON.stringify({op: 'search', source: 'node-build', data: data.toString('hex'),
+function exchange(path, data, keys, binaryFrame) {
+  const frame = binaryFrame ?? JSON.stringify({op: 'search', source: 'node-build', data: data.toString('hex'),
                                 keys: keys.map(key => key.toString('hex'))}) + '\n';
   return new Promise(resolve => {
     const socket = new net.Socket();
@@ -88,8 +96,8 @@ function exchange(path, data, keys, binary) {
     try {
       socket.connect({path}, () => {
         if (performance.now() >= end) return finish();
-        socket.write(frame);
-        if (binary) socket.end(data); // Half-close; keep reading the JSON reply.
+        if (binaryFrame) socket.end(frame); // Half-close; keep reading the JSON reply.
+        else socket.write(frame);
       });
     } catch { finish(); }
   });
@@ -110,10 +118,10 @@ function scanner(path, binary) {
     }
     const keys = encode(patterns);
     if (!enabled || busy || data.length < 65536) return {via: 'node', counts: native(data, keys)};
-    const snapshot = Buffer.from(data);
+    const {snapshot, frame} = binary ? binarySnapshot(data, keys) : {snapshot: Buffer.from(data)};
     busy = true;
     try {
-      const counts = await exchange(path, snapshot, keys, binary);
+      const counts = await exchange(path, snapshot, keys, frame);
       if (counts) return {via: 'session', counts};
       enabled = false;
       return {via: 'fallback', counts: native(snapshot, keys)};

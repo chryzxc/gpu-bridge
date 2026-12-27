@@ -44,6 +44,22 @@ async function main(path) {
   assert.equal((await offline(log)).via, 'node');
   const missing = createLogScanner(badPath);
   assert.deepEqual(await missing(log), {via: 'fallback', counts: [1, 1, 2]});
+  // Check the actual wire format, not just the shared session route label.
+  const chunks = [];
+  const capture = net.createServer({allowHalfOpen: true}, socket => {
+    socket.on('data', chunk => chunks.push(chunk));
+    socket.on('end', () => socket.end('{"result":[2,1]}\n'));
+  });
+  capture.listen(badPath);
+  await once(capture, 'listening');
+  try {
+    const result = await createBinaryLogScanner(badPath)(log, ['aa', 'WARN']);
+    assert.deepEqual(result, {via: 'session', counts: [2, 1]});
+    const prefix = Buffer.from([0, 71, 66, 49, 0, 1, 0, 0, 2, 2, 97, 97, 4, 87, 65, 82, 78]);
+    assert.deepEqual(Buffer.concat(chunks), Buffer.concat([prefix, log]));
+  } finally {
+    await new Promise(resolve => capture.close(resolve));
+  }
   const replies = ['{"error":"busy"}\n', ' '.repeat(257), null,
                    '{"result":[0,0]}', '{"result":[2,1]}\n', '{"result":[65536,65536]}\n',
                    '{"result":[0,0],"result":[0,0]}\n', '{"result":[0,0]}\n{}\n'];

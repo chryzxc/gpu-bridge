@@ -166,6 +166,18 @@ class Candidate(unittest.TestCase):
             self.assertEqual(copy.call_count, 2)
         self.assertLessEqual(engine.peak, engine.budget)
 
+    def test_readback_preserves_reusable_working_set(self):
+        # Two distinct inputs fit with one result row, but not with two.
+        data = b'a' * 4096 + b'b' * 4096
+        budget = len(data) + 31 + 33 + 128 * 4
+        engine = Batch(PoCL(), block=4096, budget=budget)
+        self.addCleanup(engine.clear, strict=True)
+        for key, count in ((b'ab', 1), (b'bb', 4095)):
+            self.assertEqual(engine.many(data, (key,)), [count])
+            self.assertEqual(engine.uploads, 2)
+            self.assertEqual(engine.evictions, 0)
+            self.assertLessEqual(engine.peak, budget)
+
     def test_partial_readback_and_single_row_budget(self):
         device = PoCL()
         for budget, sizes in ((32768, [4, 1]), (4700, [1] * 5)):

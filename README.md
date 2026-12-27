@@ -162,10 +162,13 @@ start, stop or select a backend, or grant permission to use a GPU.
 The manual CPU workflow also requires Node.js 18+ and runs `screen_test.py` on the hosted runner. `screen.cjs` compares in-process Node search against one new CLI process per job, including serialization and startup. It alternates order across 30 pairs per synthetic fixture (logs, source, overlapping matches), checking each against known counts. `NODE_SCREEN` reports median and nearest-rank p95 in milliseconds. The separate `CPU_OPENCL_SCREEN` compares native, fresh upload and resident search on a different corpus using PoCL on CPU. See [measurement scope](docs/trial.md). Neither comparison qualifies hardware or changes routing.
 
 `SESSION_SCREEN` compares the same synthetic 64 KiB, 256 KiB and 1 MiB build
-logs in Node, through one persistent native CPU session and through a fresh
+logs in Node, through JSON and binary requests to the same persistent native
+CPU session, and through a fresh
 native `gpu-bridge run` process per search. Each KiB has one `ERROR`, two
-`WARN` and three `retry` matches. Each size gets one warm-up round and 30
-measured rounds, cycling through all six execution orders. A wrong count,
+`WARN` and three `retry` matches. Each size gets one warm-up round and 32
+measured rounds. Each path runs eight times in each position and goes
+first in half its pairwise comparisons. `session` means JSON; `binary`
+uses the same CPU backend with raw bytes. A wrong count,
 unexpected route or session fallback fails the screen.
 
 Times cover each call from a ready Node Buffer through the decoded result,
@@ -173,7 +176,7 @@ including serialization and IPC where applicable. The CLI includes process
 startup and exit; the session opens a new socket per search. `SESSION_SETUP`
 reports the session's one-time launch to socket readiness separately. The
 screen reports medians, nearest-rank p95 and paired wins, not build time.
-The two bridge paths also differ in transport, so their difference does not
+The CLI and session paths also differ in transport, so their difference does not
 isolate startup cost. No GPU is used or qualified by this comparison.
 
 ### Fixed application smoke check
@@ -347,7 +350,7 @@ finally:
 
 ## Supervised batch experiment
 
-`candidate.py` compares up to 16 patterns in one OpenCL launch per block. Native search remains the default. The isolated trial verifies results, bounds worker lifetime and rejects stale samples. The optional Linux lab adapter requires explicit approval and matching device telemetry. It accepts a GPU result only after a CPU comparison and a clean worker exit within the deadline. See the [rehearsal and rollback guide](docs/trial.md) for the benchmark scope and requirements for a separate hardware lab.
+`candidate.py` compares up to 16 patterns in one OpenCL launch per block. If up to 1,024 blocks fit without deduplication alongside one result row, grouped readbacks shrink as needed to keep those blocks reusable. Native search remains the default. The isolated trial verifies results, bounds worker lifetime and rejects stale samples. The optional Linux lab adapter requires explicit approval and matching device telemetry. It accepts a GPU result only after a CPU comparison and a clean worker exit within the deadline. See the [rehearsal and rollback guide](docs/trial.md) for the benchmark scope and requirements for a separate hardware lab.
 
 The [controlled local check](docs/trial.md#controlled-local-check) allows one owner-approved synthetic trial on a nonproduction Linux host. It does not enable automatic GPU routing or qualify a device.
 

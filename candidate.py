@@ -57,6 +57,14 @@ class Batch(Search):
             return totals
         blocks = (len(data) + self.block - 1) // self.block
         rows = min(4, blocks, capacity)
+        # Don't trade a reusable input set for a larger readback group.
+        # Reserve even the boundary overlap; repeated blocks may use less.
+        if blocks <= 1024:
+            working_set = sum(min(self.block + 31, len(data) - i)
+                              for i in range(0, len(data), self.block))
+            reusable = (self.budget - working_set - len(packed)) // row_bytes
+            if reusable >= 1:
+                rows = min(rows, reusable)
         result = np.empty((rows, len(keys), lanes), dtype=np.uint32)
         scratch = len(packed) + result.nbytes
         try:
