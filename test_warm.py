@@ -72,6 +72,38 @@ class Tests(unittest.TestCase):
         self.assertFalse(p.use(j))
         self.assertFalse(qualify([]))
 
+    def test_exploration_and_qualification_use_the_same_timing_rules(self):
+        job = Job("sum", b"a")
+        for invalid in (0, -1, True, 1.0):
+            with self.subTest(invalid=invalid):
+                p = Policy()
+                self.assertFalse(p.explore(job, cpu_ns=invalid))
+                for cpu, device in ((100, invalid), (invalid, 1)):
+                    p = Policy()
+                    p.record(job, cpu, device)
+                    self.assertFalse(p.explore(job))
+                    for _ in range(2):
+                        p.record(job, 100, 20)
+                    self.assertFalse(p.use(job, cpu_ns=100))
+                p = Policy()
+                for _ in range(3):
+                    p.record(job, 100, 20)
+                self.assertTrue(p.use(job))
+                self.assertFalse(p.use(job, cpu_ns=invalid))
+        p = Policy()
+        self.assertTrue(p.explore(job, cpu_ns=1))  # No prior dispatch cost.
+        p.record(job, 100, 40)
+        self.assertFalse(p.explore(job, cpu_ns=50))
+        self.assertTrue(p.explore(job, cpu_ns=51))
+        for _ in range(2):
+            p.record(job, 100, 20)
+        self.assertTrue(p.use(job))
+        self.assertFalse(p.use(job, cpu_ns=50))
+        self.assertTrue(p.use(job, cpu_ns=51))
+        self.assertFalse(p.explore(job, cpu_ns=50))
+        p.record(job, 100, 80)
+        self.assertFalse(p.use(job, cpu_ns=1000))  # A historical miss still blocks.
+
     def test_fault(self):
         class Wrong:
             def run(self, jobs):

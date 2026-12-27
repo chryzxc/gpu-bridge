@@ -68,6 +68,73 @@ class Admission(unittest.TestCase):
         self.assertFalse(budget.fits(1))
         self.assertEqual(budget.remaining(), {"bytes_left": 0, "groups_left": 14})
 
+    def test_current_reference_can_veto_calibration_and_qualified_dispatch(self):
+        dense = Job("search", b"aaaa", keys=(b"aa",))
+        sparse = Job("search", b"bbbb", keys=dense.keys)
+        budget = GPUAllowance()
+        sent = []
+        clock = 0
+        device_cost = 400
+
+        def reference(job):
+            nonlocal clock
+            clock += 1000 if job == dense else 500
+            return native(job)
+
+        class Backend:
+            def run(self, jobs):
+                nonlocal clock
+                budget.charge(jobs)
+                sent.append(jobs)
+                clock += device_cost
+                return [[3] if j == dense else [0] for j in jobs]
+
+            def close(self):
+                pass
+
+        with (
+            Router(Backend, calibrate=True, fits=budget.fits, retain=True) as router,
+            patch("warm.perf_counter_ns", lambda: clock),
+            patch("warm.native", reference),
+        ):
+            def dispatch(*jobs):
+                group = [(j, JobFuture(), "fixture", clock) for j in jobs]
+                router._process(group)
+                for job, future, _, _ in group:
+                    self.assertEqual(future.result(1), [3] if job == dense else [0])
+                return [entry[1].receipt for entry in group]
+
+            key = router.policy.key(dense)
+            self.assertEqual(key, router.policy.key(sparse))
+            self.assertTrue(dispatch(dense)[0]["cold"])
+            self.assertFalse(router.policy.times)
+            self.assertEqual(dispatch(dense)[0]["reason"], "calibration")
+            before = budget.remaining()
+            # 400 is exactly 80% of 500: not a strict win for this request.
+            skipped, = dispatch(sparse)
+            self.assertEqual((skipped["route"], skipped["reason"]), ("cpu", "not-faster"))
+            self.assertNotIn("device_ns", skipped)
+            self.assertEqual(budget.remaining(), before)
+            self.assertEqual(list(router.policy.times[key]), [(1000, 400)])
+
+            device_cost = 200
+            for _ in range(2):
+                self.assertEqual(dispatch(dense)[0]["reason"], "calibration")
+            self.assertTrue(router.policy.use(sparse))  # History alone would qualify.
+            before = budget.remaining()
+            # Even with two newer, faster samples, the slowest still vetoes
+            # the cheap peer. The expensive peer can use the same batch.
+            skipped, selected = dispatch(sparse, dense)
+            self.assertEqual(skipped["reason"], "not-faster")
+            self.assertEqual(selected["reason"], "qualified")
+            self.assertEqual(selected["batch"], 1)
+            self.assertEqual(sent, [[dense]] * 5)
+            self.assertEqual(budget.remaining(), {
+                "groups_left": before["groups_left"] - 1,
+                "bytes_left": before["bytes_left"] - dense.device_bytes,
+            })
+            self.assertEqual(list(router.policy.times[key]), [(1000, 400)] + [(1000, 200)] * 3)
+
     def test_admission_fault_keeps_cpu_queue_alive(self):
         def broken(size):
             raise RuntimeError("admission unavailable")

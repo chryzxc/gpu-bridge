@@ -14,6 +14,7 @@ MAX = 1 << 20
 OPS = ("diff", "resize", "sum", "search")
 ALL_OPS = OPS + ("compress", "decompress")
 HISTORY_LIMIT = 256
+MIN_WARM_SAMPLES = 3
 
 
 @dataclass(frozen=True)
@@ -196,10 +197,21 @@ def native_group(jobs):
     return [refs.compute(j)[0] for j in jobs]
 
 
-def qualify(pairs):
-    return len(pairs) >= 3 and all(
-        type(a) is int and type(b) is int and 0 < b * 5 < a * 4 for a, b in pairs
+def _competitive(pairs, cpu_ns):
+    # Before batching we know only the history. At dispatch, a cheap CPU
+    # reference can veto the job even when its bucket has been winning.
+    if cpu_ns is not None and (type(cpu_ns) is not int or cpu_ns <= 0):
+        return False
+    return all(
+        type(cpu) is int and type(device) is int
+        and 0 < device * 5 < cpu * 4
+        and (cpu_ns is None or device * 5 < cpu_ns * 4)
+        for cpu, device in pairs
     )
+
+
+def qualify(pairs, *, cpu_ns=None):
+    return len(pairs) >= MIN_WARM_SAMPLES and _competitive(pairs, cpu_ns)
 
 
 class Policy:
@@ -215,12 +227,12 @@ class Policy:
             self.times.pop(next(iter(self.times)))
         self.times.setdefault(k, deque(maxlen=5)).append((cpu, device))
 
-    def use(self, j):
-        return qualify(self.times.get(self.key(j), ()))
+    def use(self, j, *, cpu_ns=None):
+        return qualify(self.times.get(self.key(j), ()), cpu_ns=cpu_ns)
 
-    def explore(self, j):
+    def explore(self, j, *, cpu_ns=None):
         samples = self.times.get(self.key(j), ())
-        return len(samples) < 3 and all(b * 5 < a * 4 for a, b in samples)
+        return len(samples) < MIN_WARM_SAMPLES and _competitive(samples, cpu_ns)
 
 
 def exact(a, b):
@@ -353,7 +365,7 @@ class Router:
             self._release()
         return self.failed
 
-    def _reason(self, j, selected_bytes=0, result=None):
+    def _reason(self, j, selected_bytes=0, result=None, *, cpu_ns=None):
         if self._stopped():
             return "stopped"
         if self._disabled():
@@ -371,9 +383,9 @@ class Router:
         # Known answers neither consume a dispatch nor train a timing bucket.
         if is_shortcut(j, result):
             return "shortcut"
-        if self.policy.use(j):
+        if self.policy.use(j, cpu_ns=cpu_ns):
             return "qualified"
-        if self.calibrate and self.policy.explore(j):
+        if self.calibrate and self.policy.explore(j, cpu_ns=cpu_ns):
             return "calibration"
         return "not-faster"
 
@@ -403,7 +415,7 @@ class Router:
                 # work, allowance debit or timing observation for this peer.
                 reason = "stopped" if self._stopped() else "reused"
             else:
-                reason = self._reason(j, selected_bytes, result)
+                reason = self._reason(j, selected_bytes, result, cpu_ns=cpu)
             record["reason"] = reason
             if reason in ("qualified", "calibration"):
                 pending.append((j, f, result, record, stamp))
