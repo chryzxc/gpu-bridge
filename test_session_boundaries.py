@@ -304,6 +304,7 @@ class Boundaries(unittest.TestCase):
         self.assertEqual(status(gpu_busy_pct=17)["gpu_busy_pct"], 17)
         self.assertIsNone(status(backend="native", temperature_c=None)["temperature_c"])
         self.assertIsNone(status(failed=True, gpu_busy_pct=None)["gpu_busy_pct"])
+        # Zero is a wire boundary, not a reading emitted by the device provider.
         self.assertIsNone(status(last=None, temperature_c=0)["last"])
         for fields in (dict(last=[]), dict(failed=1), dict(failed=None), dict(temperature_c=True),
                        dict(temperature_c=-1), dict(temperature_c=65), dict(temperature_c="40"),
@@ -523,6 +524,41 @@ class Boundaries(unittest.TestCase):
             with self.subTest(fields=fields), self.assertRaises(ValueError):
                 status(**fields)
 
+    def test_every_qualified_operation_needs_its_own_training_rows(self):
+        from shared_protocol import checked_reply
+
+        def status(reasons, operations, **fields):
+            row = dict(backend="pocl", remaining_s=1, reasons=reasons,
+                       operations=operations, **fields)
+            return checked_reply(b'{"status":true}', json.dumps(row).encode())
+
+        one = {"calibration": 4, "qualified": 2}
+        two = {"calibration": 7, "qualified": 2}
+        latest = {"reason": "qualified", "op": "sum"}
+        # Two wins may share training, or have three samples apiece and a
+        # common cold start. Reserve the known latest job only once.
+        for fields in ({}, {"last": latest}):
+            self.assertEqual(status(one, {"sum": 5, "diff": 1}, **fields)["reasons"], one)
+            self.assertEqual(status(two, {"sum": 4, "diff": 4, "search": 1},
+                                    **fields)["reasons"], two)
+            with self.assertRaises(ValueError):
+                status(one, {"sum": 4, "diff": 2}, **fields)
+            with self.assertRaises(ValueError):
+                status({**two, "calibration": 6}, {"sum": 4, "diff": 4}, **fields)
+
+        # Only diff can support both qualifications with this training budget.
+        mixed = {**one, "not-faster": 3}
+        ops = {"sum": 4, "diff": 5}
+        self.assertEqual(status(mixed, ops)["operations"], ops)
+        with self.assertRaises(ValueError):
+            status(mixed, ops, last=latest)
+        # Shortcuts need non-sum jobs outside the training and winning rows.
+        shortcut = {**two, "shortcut": 1}
+        self.assertEqual(status(shortcut, {"sum": 1, "diff": 5, "search": 4},
+                                last={"reason": "qualified", "op": "search"})["reasons"], shortcut)
+        with self.assertRaises(ValueError):
+            status(shortcut, {"sum": 2, "diff": 4, "search": 4})
+
     def test_reuse_after_fallback_needs_a_new_reference_in_a_later_group(self):
         from shared_protocol import checked_reply
 
@@ -608,6 +644,47 @@ class Boundaries(unittest.TestCase):
         ):
             with self.subTest(fields=fields), self.assertRaises(ValueError):
                 status(**fields)
+
+    def test_qualification_implies_minimum_cpu_and_training_times(self):
+        from shared_protocol import checked_reply
+
+        def status(**fields):
+            row = dict(backend="pocl", remaining_s=1, **fields)
+            return checked_reply(b'{"status":true}', json.dumps(row).encode())
+
+        latest = {"reason": "qualified"}
+        # A prior device time of one tick must beat 80% of the current CPU
+        # time. The current dispatch itself need not repeat that performance.
+        valid = dict(latest, cpu_ns=2, device_ns=4, total_ns=6)
+        self.assertEqual(status(last=valid)["last"], valid)
+        for last in (dict(latest, cpu_ns=1), dict(latest, total_ns=1),
+                     dict(latest, queue_ns=1, device_ns=1, total_ns=3)):
+            with self.subTest(last=last), self.assertRaises(ValueError):
+                status(last=last)
+        # Training needs positive device time and at least two CPU ticks.
+        # With p95=2, three training rows fit above p95 only from 60 rows.
+        self.assertEqual(status(last=latest, completed=60, p95_total_ns=2)["completed"], 60)
+        with self.assertRaises(ValueError):
+            status(last=latest, completed=59, p95_total_ns=2)
+        with self.assertRaises(ValueError):
+            status(last=valid, completed=60, p95_total_ns=2)
+        with self.assertRaises(ValueError):
+            status(reasons={"qualified": 1, "calibration": 4, "native-only": 55}, p95_total_ns=1)
+        # Two trained operations require six separate completion rows over
+        # two ticks, even if their observations shared some dispatches.
+        for n, accepted in ((119, False), (120, True)):
+            fields = dict(reasons={"calibration": 7, "qualified": 2, "native-only": n - 9},
+                          operations={"sum": 4, "diff": 4, "search": 1, "compress": n - 9},
+                          p95_total_ns=2)
+            if accepted:
+                self.assertEqual(status(**fields)["p95_total_ns"], 2)
+            else:
+                with self.assertRaises(ValueError):
+                    status(**fields)
+        # A rolled window can omit every training job, but each visible
+        # qualification still has its own minimum CPU time.
+        with self.assertRaises(ValueError):
+            status(reasons={"qualified": 13, "native-only": 243}, p95_total_ns=1)
 
     def test_status_rejects_conflicting_history_and_cpu_savings_claims(self):
         with patch("shared.socket.socket") as create:
@@ -819,7 +896,7 @@ class Boundaries(unittest.TestCase):
                         exchange("queue", job)
 
     def test_receipts_cannot_claim_dispatch_for_a_shortcut(self):
-        base = dict(bytes=1, backend="gpu", queue_ns=0, cpu_ns=1, total_ns=3)
+        base = dict(bytes=1, backend="gpu", queue_ns=0, cpu_ns=2, total_ns=3)
         verified = dict(route="verified", reason="calibration", batch=1, cold=True, device_ns=1)
         with patch("shared.socket.socket") as create:
             sock = create.return_value.__enter__.return_value
@@ -845,6 +922,8 @@ class Boundaries(unittest.TestCase):
                 answer("sum", **dict(verified, reason="qualified"))
             warm = dict(verified, reason="qualified", cold=False)
             self.assertEqual(answer("sum", **warm)["reason"], "qualified")
+            with self.assertRaises(ValueError):
+                answer("sum", **warm, cpu_ns=1)
 
     def test_receipt_accounts_for_resize_output_and_minimum_peer_bytes(self):
         job = {"op": "resize", "data": "01020304", "dims": [1, 1, 2, 1], "receipt": True}

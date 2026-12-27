@@ -1,6 +1,7 @@
 """Wire contracts for a trusted, same-user broker. No work is submitted here."""
 
 from binascii import unhexlify
+from itertools import combinations
 from types import MappingProxyType
 
 from shared_worker import GPU_TEMP_LIMIT, GPUAllowance
@@ -9,6 +10,11 @@ from warm_io import decode_request, parse_object
 
 _MAX_BATCH = 4
 MAX_SECONDS = MappingProxyType({"native": 60, "pocl": 60, "gpu": 4})
+
+_VERIFIED_REASONS = {"calibration", "qualified"}
+_ATTEMPT_REASONS = _VERIFIED_REASONS | {"fallback"}
+_CANDIDATE_REASONS = _ATTEMPT_REASONS | {"shortcut", "not-faster", "budget"}
+_REASONS = _CANDIDATE_REASONS | {"reused", "native-only", "fault", "stopped"}
 
 
 def submission(obj):
@@ -29,27 +35,21 @@ def p95_index(count):
     return (95 * count - 1) // 100
 
 
-def _valid_timing(row, *, attempted, count=None, p95=None):
-    # Receipts require the base fields; last may be partial. All durations
-    # come from the same clock and the three measured stages do not overlap.
+def _elapsed_floor(row, reason):
+    """Return a lower bound for a partial timing record, or None on conflict."""
     stages = ("queue_ns", "cpu_ns", "device_ns")
     if not all(_unsigned(row[key]) for key in (*stages, "total_ns") if key in row):
-        return False
-    elapsed = row.get("total_ns")
-    # The router vetoes candidate work on a zero CPU measurement. Even
-    # when a partial row omits it, an attempt needs at least one clock tick.
-    cpu = row.get("cpu_ns", 1 if attempted else 0)
-    if attempted and not cpu:
-        return False
+        return None
+    # Every attempt needs a positive CPU time. A qualified job also had
+    # to beat the veto against an earlier positive integer dispatch time:
+    # 5 * device < 4 * cpu is impossible with just one CPU tick.
+    minimum_cpu = 2 if reason == "qualified" else int(reason in _ATTEMPT_REASONS)
+    cpu = row.get("cpu_ns", minimum_cpu)
     minimum = row.get("queue_ns", 0) + cpu + row.get("device_ns", 0)
-    if elapsed is not None and minimum > elapsed:
-        return False
-    if p95 is None or not count or p95_index(count) != count - 1:
-        return True
-    # Here the percentile is the maximum. With one row it is also exact.
-    if elapsed is None:
-        return minimum <= p95
-    return elapsed == p95 if count == 1 else elapsed <= p95
+    elapsed = row.get("total_ns", minimum)
+    if cpu < minimum_cpu or elapsed < minimum:
+        return None
+    return elapsed
 
 
 def _valid_result(job, value):
@@ -93,7 +93,7 @@ def _valid_receipt(job, result, row):
     if (
         type(backend) is not str or backend not in MAX_SECONDS
         or row["op"] != job.op or type(row["bytes"]) is not int or row["bytes"] != len(job.data)
-        or not _valid_timing(row, attempted=row["route"] == "verified" or reason == "fallback")
+        or type(reason) is not str or _elapsed_floor(row, reason) is None
     ):
         return False
     candidate = backend != "native" and job.op in OPS
@@ -138,13 +138,48 @@ def _valid_budget(backend, budget):
     return size == MAX if not used else size <= MAX - used
 
 
-_VERIFIED_REASONS = {"calibration", "qualified"}
-_ATTEMPT_REASONS = _VERIFIED_REASONS | {"fallback"}
-_CANDIDATE_REASONS = _ATTEMPT_REASONS | {"shortcut", "not-faster", "budget"}
-_REASONS = _CANDIDATE_REASONS | {"reused", "native-only", "fault", "stopped"}
+def _training_capacity(count, p95, latest_ns, attempts, wins):
+    """Bound usable warm calibration rows; negative means the timings conflict."""
+    if p95 is None or p95 >= 3:
+        return count
+    # The latest row is already excluded from attempts and wins. Reserve
+    # its slot first, even when it ran entirely on the CPU.
+    tail = count - 1 - p95_index(count) - int(latest_ns > p95)
+    if p95 == 0:
+        # All attempts, including any training, are already above p95.
+        return count if attempts <= tail else -1
+    # At one tick, qualified jobs are above p95 too. A calibration that
+    # trained the first win needs >= 2 CPU ticks and >= 1 device tick.
+    return tail - wins if p95 == 1 else tail
 
 
-def _fits_remainder(reply, backend, slots, op=None, reason=None):
+def _fits_qualifications(operations, spare, warm_slots, wins, latest):
+    """Assign wins to trained operations, not to individual timing buckets."""
+    # Only four candidate operations. Try their subsets, never individual
+    # histories. One operation can qualify many times after training once.
+    limit = min(len(OPS), warm_slots // MIN_WARM_SAMPLES, wins + int(latest is not None))
+    for size in range(1, limit + 1):
+        for group in combinations(OPS, size):
+            if latest is not None and latest not in group:
+                continue
+            # Every selected operation needs its own warm observations and
+            # one win, unless that win was reserved as the latest completion.
+            needed = {key: MIN_WARM_SAMPLES + int(key != latest) for key in group}
+            if any(operations.get(key, 0) < n for key, n in needed.items()):
+                continue
+            if sum(n for key, n in needed.items() if key != "sum") > spare:
+                continue
+            # Shortcuts consume non-sum rows. All remaining wins can share
+            # whatever capacity the selected operations have left.
+            available = min(spare, sum(operations[key] for key in group if key != "sum"))
+            if "sum" in group:
+                available += operations["sum"]
+            if available >= size * MIN_WARM_SAMPLES + wins:
+                return True
+    return False
+
+
+def _fits_remainder(reply, backend, slots, op=None, reason=None, latest_ns=0):
     """Can the other completions fit after reserving the latest row, if known?"""
     reasons = reply.get("reasons", {}).copy()
     last = reply.get("last") or {}
@@ -162,6 +197,7 @@ def _fits_remainder(reply, backend, slots, op=None, reason=None):
             reasons[reason] -= 1
         if reasons.get("calibration", 0) < prior:
             return False
+        attempts = sum(reasons.get(key, 0) for key in _ATTEMPT_REASONS)
         required = sum(reasons.get(key, 0) for key in _CANDIDATE_REASONS)
     else:
         # Without a histogram only the supplied totals constrain earlier rows.
@@ -170,20 +206,11 @@ def _fits_remainder(reply, backend, slots, op=None, reason=None):
         fallbacks = reply.get("fallbacks", miss) - miss
         if verified < prior or fallbacks < 0:
             return False
-        required = verified + fallbacks
-    if reply.get("p95_total_ns") == 0:
-        # All attempts took positive CPU time. Only rows strictly above
-        # the percentile rank can have positive totals in this window.
-        positive = (sum(reasons.get(key, 0) for key in _ATTEMPT_REASONS)
-                    if "reasons" in reply else required)
-        # The latest completion was removed from the counts above. Even
-        # a CPU-only latest job may show a positive duration or stage.
-        if reason in _ATTEMPT_REASONS or any(
-            last.get(key) for key in ("total_ns", "queue_ns", "cpu_ns", "device_ns")
-        ):
-            positive += 1
-        if positive > count - 1 - p95_index(count):
-            return False
+        attempts = required = verified + fallbacks
+    wins = reasons.get("qualified", 0)
+    warm_slots = _training_capacity(count, reply.get("p95_total_ns"), latest_ns, attempts, wins)
+    if warm_slots < (MIN_WARM_SAMPLES if qualified else 0):
+        return False
     if backend == "native":
         return required == 0
     # Reuse completes before a fallback in the same group. Later groups
@@ -207,12 +234,10 @@ def _fits_remainder(reply, backend, slots, op=None, reason=None):
     spare = eligible - operations.get("sum", 0) - reasons.get("shortcut", 0)
     if spare < 0 or not qualified:
         return spare >= 0
-    # A known qualified last job has already used one slot. Otherwise
-    # reserve a qualified job as well as its same-operation training rows.
-    choices = (op,) if reason == "qualified" else OPS
-    needed = MIN_WARM_SAMPLES + int(reason != "qualified")
-    return any(operations.get(key, 0) >= needed and (key == "sum" or spare >= needed)
-               for key in choices)
+    # The cold start may belong to any candidate operation but cannot train.
+    warm_slots = min(warm_slots, reasons.get("calibration", prior) - 1)
+    latest = op if reason == "qualified" else None
+    return _fits_qualifications(operations, spare, warm_slots, wins, latest)
 
 
 def _fits_last(reply, backend, slots, last):
@@ -242,11 +267,15 @@ def _fits_last(reply, backend, slots, last):
             continue
         if last.get("route", route) != route or (reason == "budget" and backend != "gpu"):
             continue
-        if not _valid_timing(
-            last, attempted=route == "verified" or reason == "fallback",
-            count=slots, p95=reply.get("p95_total_ns"),
-        ):
+        latest_ns = _elapsed_floor(last, reason)
+        if latest_ns is None:
             continue
+        # In short windows the percentile is the maximum. With one row
+        # it must equal a supplied total, not just bound the known stages.
+        p95 = reply.get("p95_total_ns")
+        if p95 is not None and p95_index(slots) == slots - 1:
+            if latest_ns > p95 or (slots == 1 and last.get("total_ns", p95) != p95):
+                continue
         # A disabled router can still reuse a CPU answer. After stop even a
         # reused answer is marked stopped. One failed batch may span several rows.
         if "stopped" in reasons and reason != "stopped":
@@ -264,7 +293,7 @@ def _fits_last(reply, backend, slots, last):
                 continue
             if (reason == "native-only" and candidate) or (reason == "shortcut" and op == "sum"):
                 continue
-            if _fits_remainder(reply, backend, slots - 1, op, reason):
+            if _fits_remainder(reply, backend, slots - 1, op, reason, latest_ns):
                 return True
     return False
 
