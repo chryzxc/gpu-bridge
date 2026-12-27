@@ -50,7 +50,11 @@ The usual `result` or `hex` stays at the top level. The optional `receipt` descr
 | `queue_ns`, `cpu_ns`, `total_ns` | Time before native work, native wall time, and overall server time since submission. Socket transport is excluded. |
 | `batch`, `cold`, `device_ns` | Verified jobs only: candidate batch size, engine startup flag and candidate time for the **whole** batch. Do not add it across peers. |
 
-`send` and `shared.exchange()` add `client_ns` from encoding the request through decoding the response, including the connection, server work and socket close. `client_encode_ns` and `client_decode_ns` measure framing and decoding, respectively. Decoding includes validating the response against the original wire request, including another parse of its input buffers. The server cannot supply these fields to raw socket clients or in `status`. The difference between `client_ns` and `total_ns` includes work on **both** sides of the socket, not just transfer time. It excludes CLI startup, preparing the inputs (including hex conversion) and printing the answer. Compare the full application against a separate native baseline before claiming savings.
+`send` and `shared.exchange()` add three timings to a requested job receipt. `client_ns` covers request encoding through response decoding, including the connection, server work and socket close. `client_encode_ns` measures framing. `client_decode_ns` includes checking the response against the original wire request and parsing its input buffers again.
+
+The broker does not send these timings. Raw socket clients must measure their own round trip. The client accepts extra fields in `status`, so ignore any fields there named `client_ns`, `client_encode_ns` or `client_decode_ns`. They are not local measurements.
+
+The difference between `client_ns` and `total_ns` includes work on **both** sides of the socket, not just transfer time. `client_ns` excludes CLI startup, preparing the inputs (including hex conversion) and printing the answer. Compare the full application against a separate native baseline before claiming savings.
 
 ## Admission and limits
 
