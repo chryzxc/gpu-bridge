@@ -87,6 +87,35 @@ printf '%s\n' '{"text":"ababa","patterns":["aba","ba"]}' | ./gpu-bridge route
 
 `route` consumes one line (64 KiB including newline), returns counts in order, `status`, `reason`, `seconds` and `saved_ms`. The example returns `[2,2]`. The standalone CLI never authorizes hardware. Bad requests exit 2; search failures exit 1. `hotspots` ranks visible Linux processes each second by short name, reporting 100% per occupied logical CPU. Names can collide or be sensitive. No command arguments, environment, process memory or files from other applications are inspected. Short tasks can be missed. A busy process alone has **unknown** eligibility; the application must supply a supported operation. Neither command redirects running programs.
 
+### Stream a build into a report
+
+The manual CPU workflow feeds its test runner's combined output to
+`build-report.cjs`. It keeps the existing synthetic test log visible with
+`tee` and appends **only literal counts and byte length** to the GitHub Actions
+job summary. It does not run on push. The counts are not a pass/fail verdict.
+
+For an npm project in an approved isolated environment, set `BRIDGE_DIR` to
+this checkout and run the following in Bash from the project's root:
+
+```bash
+set -o pipefail
+npm --offline --silent run build 2>&1 | node "$BRIDGE_DIR/build-report.cjs"
+```
+
+This replaces the displayed log with one JSON object, for example
+`{"via":"node","bytes":11,"ERROR":0,"WARN":1,"retry":1}` for `WARN retry`
+followed by a newline. Use `--markdown` for a job summary. `pipefail` keeps
+an unsuccessful build from turning green when reporting succeeds; a reporting
+failure also fails the pipeline. Only use trusted builds with synthetic inputs.
+The reporter does not sandbox the build. npm offline mode does not prevent
+build scripts from accessing the network.
+
+The reporter uses Node.js 18+ on Linux with no third-party packages. It reads
+stdin to EOF, counts case-sensitive bytes across 64 KiB blocks and keeps only
+four bytes of overlap. Empty input reports zeros. It never prints input text,
+creates a log file, contacts a session or selects a device. The hosted screen
+uses Bash and npm to exercise a disposable package with no dependencies.
+
 ### Node.js build logs
 
 In an approved isolated environment, use the CommonJS adapter with a completed
@@ -103,7 +132,7 @@ async function summarize(output) {
 // {errors: 1, warnings: 1, retries: 2, via: 'node'}
 ```
 
-Pass a Buffer (1 byte to 1 MiB), optionally followed by 1–16 UTF-8 strings
+Pass a Buffer (1 byte to 1 MiB), optionally followed by an array of 1–16 UTF-8 strings
 (1–32 bytes each). The defaults are `ERROR`, `WARN`, `retry`. Counts include
 overlaps and preserve duplicate positions. These are case-sensitive byte matches,
 not line counts or a build verdict. Invalid inputs reject rather than truncate.

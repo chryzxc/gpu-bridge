@@ -2,12 +2,72 @@
 import json
 import os
 import subprocess
+import tempfile
 import unittest
 import sys
 from pathlib import Path
 
 
 class SearchScreen(unittest.TestCase):
+    @unittest.skipUnless(os.getenv('BRIDGE_SCREEN_HOST') == 'github-hosted',
+                         'hosted CPU runner only')
+    def test_build_report(self):
+        reporter = str(Path(__file__).resolve().with_name('build-report.cjs'))
+
+        def report(data, *args):
+            return subprocess.run(['node', reporter, *args], input=data, capture_output=True,
+                                  timeout=5)
+
+        for data, counts in [(b'', [0, 0, 0]),
+                             (b'\xffWARN ERRORretryretry\0', [1, 1, 2]),
+                             (b' ' * (65536 - 4) + b'WARNretry', [0, 1, 1]),
+                             (b' ' * (65536 - 2) + b'ERROR', [1, 0, 0]),
+                             (b'x' * (1048576 - 1) + b'retryWARN', [0, 1, 1])]:
+            with self.subTest(size=len(data)):
+                result = report(data)
+                self.assertEqual(result.returncode, 0)
+                self.assertEqual(result.stderr, b'')
+                self.assertEqual(json.loads(result.stdout), {
+                    'via': 'node', 'bytes': len(data), 'ERROR': counts[0],
+                    'WARN': counts[1], 'retry': counts[2],
+                })
+        sample = b'::notice::fixture\nERROR WARN retry retry\n'
+        ci = report(sample, '--markdown')
+        self.assertEqual(ci.returncode, 0)
+        self.assertEqual(ci.stderr, b'')
+        self.assertEqual(ci.stdout, (
+            f'### Build log literals (Node CPU, {len(sample)} bytes)\n\n'
+            '`ERROR`: 1 · `WARN`: 1 · `retry`: 2\n').encode())
+        invalid = report(b'', '--gpu')
+        self.assertEqual(invalid.returncode, 2)
+        self.assertEqual(invalid.stdout, b'')
+
+        # Exercise the documented pipe with real npm and an offline, synthetic package.
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / 'node_modules').mkdir()
+            (root / 'package.json').write_text(json.dumps({
+                'name': 'build-fixture', 'private': True, 'scripts': {'build': 'node build.cjs'},
+            }))
+            (root / 'build.cjs').write_text(
+                "require('node:fs').writeFileSync('index.html', '<h1>Built</h1>');\n"
+                "console.log('WARN'); console.error('retry');\n"
+                "if (process.env.FAIL_BUILD === '1') { console.error('ERROR'); process.exitCode = 7; }")
+            for fail in (False, True):
+                run = subprocess.run([
+                    'bash', '-o', 'pipefail', '-c',
+                    'npm --offline --silent run build 2>&1 | node "$1"', 'build', reporter,
+                ], cwd=root, capture_output=True, timeout=12,
+                    env={**os.environ, 'FAIL_BUILD': str(int(fail))})
+                self.assertEqual(run.returncode, 7 if fail else 0)
+                self.assertEqual(run.stderr, b'')
+                self.assertEqual((root / 'index.html').read_text(), '<h1>Built</h1>')
+                (root / 'index.html').unlink()
+                summary = json.loads(run.stdout)
+                self.assertEqual(summary['via'], 'node')
+                self.assertEqual([summary[key] for key in ('ERROR', 'WARN', 'retry')],
+                                 [int(fail), 1, 1])
+
     @unittest.skipUnless(os.getenv('BRIDGE_SCREEN_HOST') == 'github-hosted' and
                          os.getenv('OCL_ICD_VENDORS') == '/etc/OpenCL/vendors/pocl.icd',
                          'hosted CPU runner only')
