@@ -24,7 +24,7 @@ reclaims expired entries before LRU eviction. Expiry is lazy. A lock serializes
 operations through blocking copies, so no leased buffer can be evicted. Device
 methods must not call back into the cache.
 
-`object_cache.PoCL()` extends the existing CPU-only `resident.PoCL` using the
+`gpu_bridge.memory.object_cache.PoCL()` extends the existing CPU-only `gpu_bridge.compute.resident.PoCL` using the
 same pinned PyOpenCL dependency. Upload copies the source at buffer creation;
 download uses a blocking copy. There is no device scratch allocation. Separately
 allow up to twice the object length on the host for readback staging and output,
@@ -39,7 +39,7 @@ driver freed memory. Discard the worker on loss; enforce deadlines externally.
 Only run synthetic tests on explicitly approved isolated CPU runners.
 ## Recoverable memory pool
 
-`memory_pool.Pool` is a separate, opt-in Python worker component. The original
+`gpu_bridge.memory.memory_pool.Pool` is a separate, opt-in Python worker component. The original
 source must remain recoverable independently (for example, an immutable file).
 Unlike a cache keyed by the payload, a ticket holds only an opaque key, size
 and digest. Do not capture the input in the reload callback. Keep the ticket
@@ -69,7 +69,7 @@ probe must attest each allocation; a non-True result evicts it. Without this
 probe or after half a second, dedicated bytes are unknown, not inferred from
 free-memory deltas. No per-buffer residency provider ships with this component.
 
-Use `object_cache.PoCL` only on approved isolated CPU runners. For a physical
+Use `gpu_bridge.memory.object_cache.PoCL` only on approved isolated CPU runners. For a physical
 lab, `lab_pool` requires an existing identity-checked Linux binding, explicit
 approval, live samples and lab limits. It does not start the external supervisor,
 interrupt blocked driver calls or poll while idle. The caller must enforce the

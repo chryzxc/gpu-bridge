@@ -2,7 +2,7 @@
 
 ## Separate multi-batch lab API
 
-`lab_linux.run_batches(batches, limits=limits, approved=True)` is for a separately
+`gpu_bridge.devices.lab_linux.run_batches(batches, limits=limits, approved=True)` is for a separately
 approved disposable lab with an external watchdog, not the local check or the CLI.
 Pass immutable tuples, for example `(((b'aaaa', (b'aa',)),), ((b'aaaa', (b'a',)),))`.
 The result is `(counts, status, counters)` with counts `[[[3]], [[4]]]` here.

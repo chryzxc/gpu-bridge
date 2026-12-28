@@ -34,13 +34,13 @@ jobs:
         shell: bash
         run: |
           set -o pipefail
-          /usr/bin/python3 -B -m unittest discover -v -p 'test_*.py' 2>&1 \
+          /usr/bin/python3 -B -m unittest discover -s tests -t . -v -p 'test_*.py' 2>&1 \
             | tee /dev/stderr \
-            | node build-report.cjs --markdown >> "$GITHUB_STEP_SUMMARY"
+            | node node/build-report.cjs --markdown >> "$GITHUB_STEP_SUMMARY"
       - name: Compare Node and CPU-only search paths on synthetic inputs
         if: runner.environment == 'github-hosted'
         env:
           OCL_ICD_VENDORS: /etc/OpenCL/vendors/pocl.icd
           POCL_MAX_PTHREAD_COUNT: '2'
           BRIDGE_SCREEN_HOST: ${{ runner.environment }}
-        run: /usr/bin/python3 -B -m unittest -v screen_test
+        run: /usr/bin/python3 -B -m unittest -v benchmarks.screen_test

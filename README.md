@@ -4,6 +4,8 @@ Your CPU can be busy running a build or analyzing logs while your GPU sits idle.
 
 GPU Bridge is an experimental Linux toolkit that provides both for a few common tasks: searching logs, summing bytes, comparing images and resizing them. You choose which operation to hand off without rewriting the rest of your application.
 
+[Architecture and folder guide](docs/architecture.md) · [Quick start](#quick-start) · [Shared sessions](#shared-sessions)
+
 ## Where an idle GPU can help
 
 Take a tool that compares two screenshots after a build. The CPU still runs the build. But each pixel can be compared with its counterpart independently, so a GPU can check many pixels at once and return a count of how many changed.
@@ -43,7 +45,7 @@ printf '%s\n' '{"op":"sum","data":"0102"}' '{"op":"auto","data":"616161","keys":
 
 `run` reads through EOF and returns one JSON document. The example returns `results` of `[3,[2]]`. Binary results use `{"hex":"..."}`. `requested` is not proof of execution: check `route` and `fallback`. A `pocl` or `gpu` route means the entire candidate batch matched the CPU reference. The caller receives the CPU values even on a match, so changing one search result cannot change another. `elapsed_ns` includes stdin wait and verification, not interpreter startup or printing. Invalid batches fail as a unit. Supply up to 64 lines, 5 MiB encoded and 4 MiB of reserved binary output. Jobs normally take up to 1 MiB per buffer; zlib input gets 1 KiB extra framing space for round trips. Decoded data remains capped at 1 MiB.
 
-For repeated searches, put requests for the same bytes next to each other. CPU verification scans each distinct pattern once per identical input within a four-job group. RGBA comparison skips equal blocks and resize copies repeated output rows. Within each four-job OpenCL group the engine combines adjacent searches with up to 16 distinct patterns, preserving duplicates and result order. It builds only the kernel families needed. This saves launches, not the independent CPU verification. `test_fusion.py` compares separate and fused CPU OpenCL searches with separate and grouped native CPU searches. Its eight warm rounds rotate the order and check all four paths against known counts. These timings exclude startup and do not measure physical GPU or whole-application performance.
+For repeated searches, put requests for the same bytes next to each other. CPU verification scans each distinct pattern once per identical input within a four-job group. RGBA comparison skips equal blocks and resize copies repeated output rows. Within each four-job OpenCL group the engine combines adjacent searches with up to 16 distinct patterns, preserving duplicates and result order. It builds only the kernel families needed. This saves launches, not the independent CPU verification. `tests/test_fusion.py` compares separate and fused CPU OpenCL searches with separate and grouped native CPU searches. Its eight warm rounds rotate the order and check all four paths against known counts. These timings exclude startup and do not measure physical GPU or whole-application performance.
 
 `compare` uses Pillow and the CPU. It counts differing converted 8-bit RGBA pixels, including alpha, and returns `identical`, `different_pixels` and `pixels`. A difference is a valid result, not a command failure. Use equal-size, single-frame PNGs up to 9 million pixels, 8192 pixels per side and 40 MiB per file. Comparison is tiled; the decoder can still hold both images in memory.
 
@@ -51,21 +53,21 @@ In an approved isolated CPU lab, add `--backend pocl --approved-lab` to `run` fo
 
 ### Submit work from an application
 
-Use UTF-8 JSON without a byte-order mark. `run`, `route`, `worker`, `send ... json`, the session socket and `warm_io.py` reject duplicate object fields and unquoted `NaN`, `Infinity` or `-Infinity`. Decimal and exponent tokens must decode to finite numbers. Repeated entries in a pattern array are valid and keep their positions.
+Use UTF-8 JSON without a byte-order mark. `run`, `route`, `worker`, `send ... json`, the session socket and `gpu_bridge/routing/warm_io.py` reject duplicate object fields and unquoted `NaN`, `Infinity` or `-Infinity`. Decimal and exponent tokens must decode to finite numbers. Repeated entries in a pattern array are valid and keep their positions.
 
 In an approved isolated environment, send one JSON object per line to the native adapter. For example, this counts overlapping matches of `aa` in `aaa`:
 
 ```sh
-printf '%s\n' '{"op":"auto","data":"616161","keys":["6161"]}' | python3 warm_io.py
+printf '%s\n' '{"op":"auto","data":"616161","keys":["6161"]}' | python3 -m gpu_bridge.routing.warm_io
 ```
 
 The reply is `{"result": [2]}`. Use hex strings for bytes, `other` for a second packed RGBA image, `keys` for patterns or `dims` for `[width,height,new_width,new_height]`. Auto mode rejects ambiguous requests. Use explicit `sum`, `compress` or `decompress` for plain bytes. Binary responses use `hex`. The adapter accepts up to 256 lines per invocation. It never scans processes or starts a service.
 
-Python callers can share one `warm.Router` and submit `warm.Job` objects from different producers. The queue holds 16 jobs, raises `queue.Full` on overload and groups up to four submissions. `Router` waits up to four milliseconds for peers of an eligible device job by default; `batch_wait_ms=0` drains only ready jobs, as the shared session does by default. Read each future outside the worker thread. The router keeps the last 256 timings in `history`, not input contents. Close it with a context manager. Device resources expire after an idle interval. Backend faults disable further trials on that router. Use only trusted in-process CPU backends here; a thread cannot interrupt a stalled driver.
+Python callers can share one `gpu_bridge.routing.warm.Router` and submit `gpu_bridge.routing.warm.Job` objects from different producers. The queue holds 16 jobs, raises `queue.Full` on overload and groups up to four submissions. `Router` waits up to four milliseconds for peers of an eligible device job by default; `batch_wait_ms=0` drains only ready jobs, as the shared session does by default. Read each future outside the worker thread. The router keeps the last 256 timings in `history`, not input contents. Close it with a context manager. Device resources expire after an idle interval. Backend faults disable further trials on that router. Use only trusted in-process CPU backends here; a thread cannot interrupt a stalled driver.
 
-`warm_io.screenshot` uses Pillow for single-frame PNGs. `warm_media.video` uses FFmpeg for trusted, short Matroska fixtures and returns silent lossless FFV1 at the requested frame rate. Codecs and zlib stay on CPU. Only pixel comparison, nearest-neighbor resizing, byte sums and multi-pattern search have OpenCL kernels. The hosted rehearsal installs Pillow and FFmpeg alongside the CPU OpenCL dependencies.
+`gpu_bridge.routing.warm_io.screenshot` uses Pillow for single-frame PNGs. `gpu_bridge.compute.warm_media.video` uses FFmpeg for trusted, short Matroska fixtures and returns silent lossless FFV1 at the requested frame rate. Codecs and zlib stay on CPU. Only pixel comparison, nearest-neighbor resizing, byte sums and multi-pattern search have OpenCL kernels. The hosted rehearsal installs Pillow and FFmpeg alongside the CPU OpenCL dependencies.
 
-For a separately approved disposable lab only, `warm_lab.run` accepts immutable groups of jobs and [explicit limits](docs/trial.md). It supervises one child across groups, checks identity and telemetry through shutdown, and rejects mismatches. An external watchdog is still mandatory. This is not the single-call local check. No device is enabled by default.
+For a separately approved disposable lab only, `gpu_bridge.devices.warm_lab.run` accepts immutable groups of jobs and [explicit limits](docs/trial.md). It supervises one child across groups, checks identity and telemetry through shutdown, and rejects mismatches. An external watchdog is still mandatory. This is not the single-call local check. No device is enabled by default.
 
 Calibration compares backend time against native time by operation and size. Verification still runs on the CPU. To assess end-to-end benefit, use `./gpu-bridge assess < measurements.json` on independently collected [paired application measurements](docs/qualification.md). It reports why each cold or warm phase failed, including cases where only one execution order wins. It does not probe hardware, change policy or authorize deployment.
 
@@ -74,7 +76,7 @@ Calibration compares backend time against native time by operation and size. Ver
 In an isolated test environment, pipe a completed log into the CPU-only adapter:
 
 ```sh
-printf 'warning: retry retry\n' | python3 logscan.py warning retry
+printf 'warning: retry retry\n' | python3 -m gpu_bridge.api.logscan warning retry
 ```
 
 The JSON counts follow argument order (`[1, 2]` here). Matches are case-sensitive,
@@ -82,10 +84,10 @@ include overlaps and never span logs. Input is 1 byte to 1 MiB; supply 1–16 UT
 literals of 1–32 bytes each. No log content is returned. Use only non-sensitive
 patterns on the command line. This counts literals, not test outcomes.
 
-Python callers can pass `logscan.scan((first, second), (b'warning', b'retry'))`
+Python callers can pass `gpu_bridge.api.logscan.scan((first, second), (b'warning', b'retry'))`
 with up to 16 nonempty byte strings totaling at most 1 MiB. Only a trusted
 [disposable lab supervisor](docs/trial.md) may supply `approved=True`, validated
-`limits` and optional `cancel` to use `lab_linux.run_batches`. Never derive these
+`limits` and optional `cancel` to use `gpu_bridge.devices.lab_linux.run_batches`. Never derive these
 from application input. Keep the external watchdog and telemetry active. `native`
 and `retry` are CPU results; `verified` includes worker counters and CPU validation,
 not proof of speedup. The hosted test compares the same captured test-runner output
@@ -110,7 +112,7 @@ printf '%s\n' '{"text":"ababa","patterns":["aba","ba"]}' | ./gpu-bridge route
 ### Stream a build into a report
 
 The manual CPU workflow feeds its test runner's combined output to
-`build-report.cjs`. It keeps the existing synthetic test log visible with
+`node/build-report.cjs`. It keeps the existing synthetic test log visible with
 `tee` and appends **only literal counts and byte length** to the GitHub Actions
 job summary. It does not run on push. The counts are not a pass/fail verdict.
 
@@ -119,7 +121,7 @@ this checkout and run the following in Bash from the project's root:
 
 ```bash
 set -o pipefail
-npm --offline --silent run build 2>&1 | node "$BRIDGE_DIR/build-report.cjs"
+npm --offline --silent run build 2>&1 | node "$BRIDGE_DIR/node/build-report.cjs"
 ```
 
 This replaces the displayed log with one JSON object, for example
@@ -142,7 +144,7 @@ In an approved isolated environment, use the CommonJS adapter with a completed
 build log. It needs only Node.js 18+ on Linux. Reuse one scanner across builds:
 
 ```js
-const {createLogScanner} = require('./build-log.cjs');
+const {createLogScanner} = require('./node/build-log.cjs');
 const scan = createLogScanner(); // no socket or subprocess
 async function summarize(output) {
   const {counts: [errors, warnings, retries], via} = await scan(output);
@@ -183,7 +185,7 @@ start, stop or select a backend, or grant permission to use a GPU.
 input changes. No broker is needed by default.
 
 ```js
-const {prepareLog} = require('./build-log.cjs');
+const {prepareLog} = require('./node/build-log.cjs');
 async function inspect(output) {
   const input = prepareLog(output);
   try {
@@ -211,7 +213,7 @@ other processes or temporary allocations. Limit live handles in the application.
 
 ### Hosted search comparison
 
-The manual CPU workflow also requires Node.js 18+ and runs `screen_test.py` on the hosted runner. `screen.cjs` compares in-process Node search against one new CLI process per job, including serialization and startup. It alternates order across 30 pairs per synthetic fixture (logs, source, overlapping matches), checking each against known counts. `NODE_SCREEN` reports median and nearest-rank p95 in milliseconds. The separate `CPU_OPENCL_SCREEN` compares native, fresh upload and resident search on a different corpus using PoCL on CPU. See [measurement scope](docs/trial.md). Neither comparison qualifies hardware or changes routing.
+The manual CPU workflow also requires Node.js 18+ and runs `benchmarks/screen_test.py` on the hosted runner. `benchmarks/screen.cjs` compares in-process Node search against one new CLI process per job, including serialization and startup. It alternates order across 30 pairs per synthetic fixture (logs, source, overlapping matches), checking each against known counts. `NODE_SCREEN` reports median and nearest-rank p95 in milliseconds. The separate `CPU_OPENCL_SCREEN` compares native, fresh upload and resident search on a different corpus using PoCL on CPU. See [measurement scope](docs/trial.md). Neither comparison qualifies hardware or changes routing.
 
 `SESSION_SCREEN` compares the same synthetic 64 KiB, 256 KiB and 1 MiB build
 logs in Node, through JSON and binary requests to the same persistent native
@@ -233,13 +235,13 @@ isolate startup cost. No GPU is used or qualified by this comparison.
 
 ### Fixed application smoke check
 
-On the approved hosted CPU runner, `node once.cjs | python3 -B once.py` sends synthetic log lines to a single PoCL search. It requires verified counts `[128, 256, 0]` for `ERROR`, `retry`, and `timeout`. No agent or application logs are needed. `seconds` includes verification, not Node or Python startup.
+On the approved hosted CPU runner, `node benchmarks/once.cjs | python3 -B -m gpu_bridge.bench.once` sends synthetic log lines to a single PoCL search. It requires verified counts `[128, 256, 0]` for `ERROR`, `retry`, and `timeout`. No agent or application logs are needed. `seconds` includes verification, not Node or Python startup.
 
 Only under the [controlled trial rules](docs/trial.md), an external supervisor may pass both `--approved-lab` and `--device PCI_SLOT` to the Python process. It must enforce an independent five-second deadline and monitor telemetry. The flags alone do not provide that protection. Any fallback or mismatch fails the check. This does not enable application routing or prove a speedup.
 
 ### Trusted one-shot supervisor
 
-A separately approved disposable GPU lab can call `workloads.one(binary_input, **policy)` with the same pipe format or `workloads.route(data, keys, **policy)` with immutable bytes (up to 1 MiB) and a tuple of patterns. Never take policy from the requesting app. Follow [trial controls](docs/trial.md) including an external watchdog. Use a fresh supervisor per approval; stop and quarantine on failures. Not for production or the limited local smoke check.
+A separately approved disposable GPU lab can call `gpu_bridge.api.workloads.one(binary_input, **policy)` with the same pipe format or `gpu_bridge.api.workloads.route(data, keys, **policy)` with immutable bytes (up to 1 MiB) and a tuple of patterns. Never take policy from the requesting app. Follow [trial controls](docs/trial.md) including an external watchdog. Use a fresh supervisor per approval; stop and quarantine on failures. Not for production or the limited local smoke check.
 
 The supervisor supplies `approved=True`, `limits` (lab_guard.Limits), a nonempty `runtime` fingerprint including the current driver, device and build, and three independently reviewed `Session(case, name, pairs)` records. Compute `case` at measurement time with `case_id(data, keys, limits, runtime)`. Use independent, exact, fault-free sessions under the [safety criteria](docs/plan.md); verify provenance and freshness externally. `pairs` is a tuple of 30–10,000 paired end-to-end (CPU ms, trial ms) tuples per session. Each must improve median time by at least 15% without worsening p95 by more than 5%. Memory-only wins are not used here.
 
@@ -312,7 +314,7 @@ The first response contains `[[2, 2], [2], [2]]` in submission order. The worker
 To inspect an existing trial in an approved lab, pipe a trusted supervisor’s newline-delimited JSON into the HTML viewer. Use a **new** file in a private directory. Open the file in a browser; it refreshes while input is open and becomes a static report at EOF.
 
 ```sh
-python3 offload_view.py trial.html < trial.jsonl
+python3 -m gpu_bridge.tools.offload_view trial.html < trial.jsonl
 ```
 
 Each outcome needs `status` (`verified`, `native`, `retry` or `timeout`) and elapsed `seconds`. Optional `peak` is the maximum temperature in °C. The report keeps the latest 50 rows. Session totals retain timeouts, failed trials and invalid or unknown records even after those rows scroll out. Host samples show the latest reading and the highest observed value for each metric across the input stream. Missing values do not reset earlier peaks. These are sampled host peaks, not per-job measurements; brief spikes can be missed. It displays what the supervisor reports; it cannot independently verify a GPU launch. The CPU worker does not emit this format.
@@ -320,7 +322,7 @@ Each outcome needs `status` (`verified`, `native`, `retry` or `timeout`) and ela
 For a separate host activity view in an **approved GPU lab**, set `PCI_SLOT` to the approved device’s canonical PCI address. Both tools use only the Python standard library.
 
 ```sh
-python3 offload_sample.py --approved-lab --slot "$PCI_SLOT" --seconds 10 | python3 offload_view.py activity.html
+python3 -m gpu_bridge.tools.offload_sample --approved-lab --slot "$PCI_SLOT" --seconds 10 | python3 -m gpu_bridge.tools.offload_view activity.html
 ```
 
 The sampler reads aggregate CPU usage and, where Linux exposes them, GPU busy percentage, used VRAM and temperature. It skips device counters while suspended. Missing readings appear as dashes, not zero. Samples do not count as jobs: other applications can use the same GPU. This one-second display is not a safety watchdog. A supervisor can interleave sample records and outcomes in one stream. Neither command runs a workload, changes routing or starts a network service.
@@ -330,7 +332,7 @@ The sampler reads aggregate CPU usage and, where Linux exposes them, GPU busy pe
 This example counts overlapping matches in the approved CPU lab. Both `aba` and `ba` occur twice in `ababa`:
 
 ```python
-from bridge import Bridge
+from gpu_bridge.api.bridge import Bridge
 
 bridge = Bridge(mode="auto")
 bridge.cache("sample", b"ababa")
@@ -349,7 +351,7 @@ The [volatile object cache](docs/cache.md) is a separate worker component. The [
 On an explicitly approved disposable Linux lab machine, run this read-only diagnostic:
 
 ```sh
-python3 probe.py
+python3 -m gpu_bridge.devices.probe
 ```
 
 It reports `total_mib` and `free_mib` for exactly one recognized graphics controller. A snapshot is not a reservation. The probe stops rather than guessing between devices. It does not launch a kernel. The old `--exercise` path is disabled; lab computation requires a supervisor.
@@ -366,10 +368,10 @@ Discovery is not approval. Native execution remains the default. No physical dev
 | --- | --- |
 | Share work between trusted processes | [Bounded foreground broker](docs/shared.md) with per-job receipts and native fallback |
 | Count matches, sum bytes, compare or resize packed RGBA | Native and opt-in, CPU-verified OpenCL paths in `run` and `session` |
-| Read video memory usage | Implemented in `probe.py` |
+| Read video memory usage | Implemented in `gpu_bridge/devices/probe.py` |
 | Compare a synthetic OpenCL operation with a CPU result | Experimental code; execution gated |
-| Count changed pixels in RGBA8 batches | CPU implementation in `rgba.py`; [evaluation protocol](docs/validation.md) |
-| Model admission, cancellation, deadlines and device loss | CPU-only model in `simulation.py`; no hardware access |
+| Count changed pixels in RGBA8 batches | CPU implementation in `gpu_bridge/compute/rgba.py`; [evaluation protocol](docs/validation.md) |
+| Model admission, cancellation, deadlines and device loss | CPU-only model in `gpu_bridge/routing/simulation.py`; no hardware access |
 | Cache disposable objects and handle device loss | [Separate cache](docs/cache.md) with a CPU OpenCL backend and simulated device loss |
 
 ## Compare images on the CPU
@@ -377,7 +379,7 @@ Discovery is not approval. Native execution remains the default. No physical dev
 Each image is a `(width, height, bytes)` tuple with tightly packed RGBA8 pixels. Pass an iterable of 1–32 equally sized candidates. Each image is limited to 16,777,216 pixels. A change in any channel counts once, even if the pixel is transparent. Invalid inputs raise `ValueError`; no partial results are returned, although earlier candidates may already have been compared.
 
 ```python
-from rgba import compare_batch
+from gpu_bridge.compute.rgba import compare_batch
 
 reference = (1, 1, bytes([0, 0, 0, 255]))
 changed = (1, 1, bytes([255, 255, 255, 255]))
@@ -388,10 +390,10 @@ The comparison skips identical blocks. It reads caller-owned buffers without pre
 
 ## Search immutable data with a bounded cache
 
-`resident.py` is an opt-in OpenCL experiment on a CPU, not a physical VRAM backend. It uses [PoCL](https://portablecl.org/) through PyOpenCL. One worker owns the queue and cache. The original bytes or files remain authoritative. No directory is scanned implicitly.
+`gpu_bridge/compute/resident.py` is an opt-in OpenCL experiment on a CPU, not a physical VRAM backend. It uses [PoCL](https://portablecl.org/) through PyOpenCL. One worker owns the queue and cache. The original bytes or files remain authoritative. No directory is scanned implicitly.
 
 ```python
-from resident import Search, PoCL
+from gpu_bridge.compute.resident import Search, PoCL
 
 worker = Search(PoCL())  # isolated CPU lab only
 try:
@@ -407,7 +409,7 @@ finally:
 
 ## Supervised batch experiment
 
-`candidate.py` compares up to 16 patterns in one OpenCL launch per block. If up to 1,024 blocks fit without deduplication alongside one result row, grouped readbacks shrink as needed to keep those blocks reusable. Native search remains the default. The isolated trial verifies results, bounds worker lifetime and rejects stale samples. The optional Linux lab adapter requires explicit approval and matching device telemetry. It accepts a GPU result only after a CPU comparison and a clean worker exit within the deadline. See the [rehearsal and rollback guide](docs/trial.md) for the benchmark scope and requirements for a separate hardware lab.
+`gpu_bridge/compute/candidate.py` compares up to 16 patterns in one OpenCL launch per block. If up to 1,024 blocks fit without deduplication alongside one result row, grouped readbacks shrink as needed to keep those blocks reusable. Native search remains the default. The isolated trial verifies results, bounds worker lifetime and rejects stale samples. The optional Linux lab adapter requires explicit approval and matching device telemetry. It accepts a GPU result only after a CPU comparison and a clean worker exit within the deadline. See the [rehearsal and rollback guide](docs/trial.md) for the benchmark scope and requirements for a separate hardware lab.
 
 The [controlled local check](docs/trial.md#controlled-local-check) allows one owner-approved synthetic trial on a nonproduction Linux host. It does not enable automatic GPU routing or qualify a device.
 
@@ -416,7 +418,7 @@ The [controlled local check](docs/trial.md#controlled-local-check) allows one ow
 Use the manual CPU workflow on an approved hosted runner. The full suite requires the PoCL CPU runtime, PyOpenCL and NumPy. With only the PoCL ICD visible, the test command is:
 
 ```sh
-python3 -B -m unittest discover -v -p 'test_*.py'
+python3 -B -m unittest discover -s tests -t . -v -p 'test_*.py'
 ```
 
 The tests check byte-level correctness and simulated failures without opening a GPU. Synthetic timings include native search, fresh uploads and warm reuse on the same CPU. They do not establish hardware compatibility or performance. The optional compute dependencies are listed in `requirements.in`, with pinned distributions in `requirements.txt`. Installing them does not enable GPU execution.

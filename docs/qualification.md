@@ -22,7 +22,7 @@ Each observation contains exactly these seven fields:
 | `verified` | Boolean: full output matched the independent reference. |
 | `physical` | Boolean: confirmed physical GPU execution, not a requested backend, simulation, CPU OpenCL or fallback. |
 
-All times must be positive integer nanoseconds below 2^63. All three boolean indicators (`safe`, `verified`, `physical`) must be literal `true` to pass. The screen cannot verify provenance, independence or truthful labels. It rejects unknown fields. `warm_report.assess(rows)` also accepts an entire phase without `order` for exploration only; use `review(sessions)` or `release_gate(sessions)` for the full decision.
+All times must be positive integer nanoseconds below 2^63. All three boolean indicators (`safe`, `verified`, `physical`) must be literal `true` to pass. The screen cannot verify provenance, independence or truthful labels. It rejects unknown fields. `gpu_bridge.routing.warm_report.assess(rows)` also accepts an entire phase without `order` for exploration only; use `review(sessions)` or `release_gate(sessions)` for the full decision.
 
 ## Reading the decision
 

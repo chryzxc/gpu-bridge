@@ -13,7 +13,7 @@ printf '%s\n' '{"op":"sum","data":"0102"}' | ./gpu-bridge send "$Q" json
 
 Use `logs -- --receipt -x` to search for flags as literal strings. Only `logs` accepts positional patterns: provide 1–16, each 1–32 bytes after UTF-8 encoding. Invalid patterns or extra arguments such as `stop extra` cause exit 2 before the client reads stdin or contacts the session.
 
-The first command counts overlapping UTF-8 patterns in up to 1 MiB of bytes. The second compares two concatenated equal-length raw RGBA frames (up to 1 MiB each), not PNG files. The third takes one `run` job. A successful request returns `result` or binary `hex`. A nonzero exit is not a valid result. Programs can also call `shared.exchange(path, request)` directly or send one newline-terminated JSON object per Unix stream connection. Status and stop use `{"status":true}` and `{"stop":true}`.
+The first command counts overlapping UTF-8 patterns in up to 1 MiB of bytes. The second compares two concatenated equal-length raw RGBA frames (up to 1 MiB each), not PNG files. The third takes one `run` job. A successful request returns `result` or binary `hex`. A nonzero exit is not a valid result. Programs can also call `gpu_bridge.sessions.shared.exchange(path, request)` directly or send one newline-terminated JSON object per Unix stream connection. Status and stop use `{"status":true}` and `{"stop":true}`.
 
 **Optional binary search requests.** `createBinaryLogScanner(path)` uses
 one stream per request. Send `00 47 42 31` (hex), the unsigned four-byte
@@ -84,7 +84,7 @@ The usual `result` or `hex` stays at the top level. The optional `receipt` descr
 | `queue_ns`, `cpu_ns`, `total_ns` | Time before native work, native wall time, and overall server time since submission. Socket transport is excluded. |
 | `batch`, `cold`, `device_ns` | Verified jobs only: candidate batch size, engine startup flag and candidate time for the **whole** batch. Do not add it across peers. |
 
-`send` and `shared.exchange()` add three timings to a requested job receipt. `client_ns` covers request encoding through response decoding, including the connection, server work and socket close. `client_encode_ns` measures framing. `client_decode_ns` includes checking the response against the original wire request and parsing its input buffers again.
+`send` and `gpu_bridge.sessions.shared.exchange()` add three timings to a requested job receipt. `client_ns` covers request encoding through response decoding, including the connection, server work and socket close. `client_encode_ns` measures framing. `client_decode_ns` includes checking the response against the original wire request and parsing its input buffers again.
 
 The broker does not send these timings. Raw socket clients must measure their own round trip. The client accepts extra fields in `status`, so ignore any fields there named `client_ns`, `client_encode_ns` or `client_decode_ns`. They are not local measurements.
 
