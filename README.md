@@ -317,6 +317,8 @@ assert bridge.route == "native"
 
 The named store holds host bytes. See [routing and calibration](docs/routing.md) for the isolated CPU experiment and opt-in device inventory. These are not hardware qualification results.
 
+The experimental [recoverable memory pool](docs/cache.md#recoverable-memory-pool) can search a stored buffer without downloading the input. It is not system swap, and allocated bytes are not proof of dedicated VRAM residency or RAM savings.
+
 The [volatile object cache](docs/cache.md) is a separate worker component. The [Sysman reader](docs/intel.md) is an experimental telemetry interface, not a hardware support claim.
 
 ## Read-only device probe

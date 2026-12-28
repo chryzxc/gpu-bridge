@@ -37,3 +37,42 @@ readback or failed `buf.release()` permanently sets `disabled` and triggers
 best-effort cleanup of all entries. Zero logical usage cannot prove a failed
 driver freed memory. Discard the worker on loss; enforce deadlines externally.
 Only run synthetic tests on explicitly approved isolated CPU runners.
+## Recoverable memory pool
+
+`memory_pool.Pool` is a separate, opt-in Python worker component. The original
+source must remain recoverable independently (for example, an immutable file).
+Unlike a cache keyed by the payload, a ticket holds only an opaque key, size
+and digest. Do not capture the input in the reload callback. Keep the ticket
+private to the worker. Never discard the only copy of data.
+
+```python
+def search(pool, load_immutable):
+    ticket = pool.store(load_immutable(), ttl=3)
+    if ticket is None:
+        return None  # caller uses its normal CPU path
+    return pool.count(ticket, b'WARN', load_immutable)
+```
+
+The owner must `close()` in `finally`. Reuse tickets across searches. A hit
+runs the existing overlapping-match kernel on the stored input and returns
+only counters, not the input. `read(ticket, reload)` instead downloads and
+verifies bytes. On a miss or device failure both paths reload and verify the
+source; missing or changed backing data is an error. Never publish a candidate
+count without independent verification. `device` can mean CPU OpenCL.
+
+The pool reserves 1,056 bytes for a pattern and counters inside the 16 MiB
+ceiling. LRU and TTL eviction are synchronous; call `refresh()` between jobs.
+Unknown or insufficient free space disables and drains the pool. `stats()`
+reports logical allocations; evictions count successful admission replacements
+and refresh removals, not shutdown. A trusted optional `dedicated(buffer)`
+probe must attest each allocation; a non-True result evicts it. Without this
+probe or after half a second, dedicated bytes are unknown, not inferred from
+free-memory deltas. No physical residency provider ships with this component.
+
+Use `object_cache.PoCL` only on approved isolated CPU runners. For a physical
+lab, `lab_pool` requires an existing identity-checked Linux binding, explicit
+approval, live samples and lab limits. It does not start the external supervisor,
+interrupt blocked driver calls or poll while idle. The caller must enforce the
+hard deadline and monitoring throughout, including setup and cleanup. No CLI,
+shared session or automatic route enables this pool. Measure host peak memory,
+driver staging, total CPU time and end-to-end latency separately before use.
