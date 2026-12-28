@@ -1,19 +1,25 @@
 # GPU Bridge
 
-GPU Bridge lets Linux applications submit byte searches, byte sums, RGBA comparisons and nearest-neighbor resizes. It uses the CPU by default. It does not intercept other programs, redirect arbitrary builds or turn video memory into system RAM.
+GPU Bridge is an experimental Linux toolkit for applications that repeatedly search bytes, sum data, or compare and resize RGBA images. It gives you a CPU implementation and a way to evaluate whether moving a specific operation and its reusable data to a GPU is worth the cost.
 
-**Experimental.** OpenCL is opt-in and restricted to approved isolated labs. The shared session checks candidate results against the CPU. A match shows correctness for that request, not a speedup. No physical device is qualified for production.
+## What problem does it solve?
 
-| What you need | Interface |
+Imagine three checks looking for errors, warnings and retries in the same log. Starting a process for each check, copying the log repeatedly and scanning for the same words wastes work. GPU Bridge lets you **batch the checks, reuse one input and cache repeated answers**. You can do this without a GPU.
+
+For workloads that still use too much CPU time or host memory, a supervised lab worker can keep a recoverable copy in an OpenCL buffer and search it in place. The application can release its own copy if it can reload the original. Uploads, driver allocations and CPU verification still cost time and memory. Measure the whole job before deciding whether to offload.
+
+**CPU by default.** Your application submits the work explicitly. GPU Bridge does not speed up an entire build, intercept unrelated processes, change swap or turn VRAM into extra system RAM. Physical GPU experiments require an approved isolated lab. No production speedup or RAM saving is established.
+
+| I want to… | Start here |
 | --- | --- |
-| Run a bounded batch from any language | [Quick start](#quick-start) · `gpu-bridge run` |
-| Share a worker and see why each job took its route | [Shared sessions](docs/shared.md) · `session` and `send --receipt` |
-| Count overlapping matches in a stream | [Application adapter](#submit-work-from-an-application) |
-| Understand the safety limits | [Trial controls](docs/trial.md) · [Measurement plan](docs/plan.md) |
-
-## Shared sessions
-
-Use a [bounded foreground session](docs/shared.md) to submit work from multiple trusted processes and reuse search buffers. Add `--receipt` to a `send` job to see its own route, reason, server timings and client round-trip time rather than another client's latest completion. `send ... status` reports aggregate statistics and remaining GPU allowance. By default, a session groups ready jobs without waiting. For concurrent clients, `session --batch-wait-ms 1` allows a short wait for more device work. Within a group, repeated requests can reuse CPU answers without another dispatch. No background installation or automatic interception.
+| Submit a batch from any language | [JSON command line](#quick-start) |
+| Count overlapping matches in cached data | [Python search example](#application-search) |
+| Search the same buffer for several callers | [Node.js `prepareLog` example](#search-one-input-for-several-callers) |
+| Process a build log without keeping the whole stream | [Streaming report](#stream-a-build-into-a-report) |
+| Compare two images | [CPU image comparison](#compare-images-on-the-cpu) |
+| Share a worker and inspect routing decisions | [Shared sessions](#shared-sessions) |
+| Understand GPU storage and its limits | [Recoverable pool](docs/cache.md#recoverable-memory-pool) · [Residency accounting](docs/cache.md#client-memory-accounting) |
+| Evaluate an offload candidate | [How it works](#how-it-works) · [Safety controls](docs/trial.md) · [Qualification](docs/qualification.md) |
 
 ## Quick start
 
@@ -75,6 +81,10 @@ and `retry` are CPU results; `verified` includes worker counters and CPU validat
 not proof of speedup. The hosted test compares the same captured test-runner output
 on native CPU and CPU OpenCL, excluding generation, including worker startup.
 
+
+## Shared sessions
+
+Use a [bounded foreground session](docs/shared.md) to submit work from multiple trusted processes and reuse search buffers. Add `--receipt` to a `send` job to see its own route, reason, server timings and client round-trip time rather than another client's latest completion. `send ... status` reports aggregate statistics and remaining GPU allowance. By default, a session groups ready jobs without waiting. For concurrent clients, `session --batch-wait-ms 1` allows a short wait for more device work. Within a group, repeated requests can reuse CPU answers without another dispatch. No background installation or automatic interception.
 
 ## From any application (isolated lab only)
 
@@ -231,7 +241,10 @@ One-shot cases that meet the lab criteria use the guarded Linux batch search wit
 
 ## How it works
 
-An application submits a specific operation, such as counting matches in a block of text. **GPU Bridge does not redirect other Linux processes or turn video memory into system RAM.**
+1. **Submit an operation.** For example, `616161` is the hex encoding of `aaa`. Searching for `6161` (`aa`) gives two overlapping matches.
+2. **Choose the execution path.** The default batch runs on the CPU. A shared session can group work and reuse buffers. GPU execution requires separate approval and safety checks.
+3. **Check the result.** The supervised batch compares candidate output with the CPU reference. Inspect the route and fallback reason, not just the requested backend.
+4. **Measure the tradeoff.** Compare end-to-end latency, total CPU time and peak host memory with the native application. A buffer allocation alone does not prove that data stayed in VRAM.
 
 **Today:** `Bridge.search()` runs on the CPU. Even in `auto` mode, the only alternative to native search is an explicitly enabled CPU lab experiment. It uses PoCL to run OpenCL on the CPU, not on a physical GPU.
 

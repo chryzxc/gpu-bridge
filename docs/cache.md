@@ -67,7 +67,7 @@ reports logical allocations; evictions count successful admission replacements
 and refresh removals, not shutdown. A trusted optional `dedicated(buffer)`
 probe must attest each allocation; a non-True result evicts it. Without this
 probe or after half a second, dedicated bytes are unknown, not inferred from
-free-memory deltas. No physical residency provider ships with this component.
+free-memory deltas. No per-buffer residency provider ships with this component.
 
 Use `object_cache.PoCL` only on approved isolated CPU runners. For a physical
 lab, `lab_pool` requires an existing identity-checked Linux binding, explicit
@@ -76,3 +76,28 @@ interrupt blocked driver calls or poll while idle. The caller must enforce the
 hard deadline and monitoring throughout, including setup and cleanup. No CLI,
 shared session or automatic route enables this pool. Measure host peak memory,
 driver staging, total CPU time and end-to-end latency separately before use.
+
+## Client memory accounting
+
+In an approved Linux worker, pass `client=(fd, expected_client_id)` to
+`lab_pool` only if the supervisor already knows the OpenCL runtime's DRM
+client and can keep that descriptor open. Do not open a second client to
+measure the first. With no such binding, omit the option.
+
+`pool.client_residency()` reads at most 64 KiB plus one overflow byte from
+`/proc/self/fdinfo/<fd>`. It checks the amdgpu driver, bound PCI address and
+expected client ID on each call. No descriptor discovery, device opens,
+background sampling or new dependencies. The lab guard runs before and after
+the read. Failed safety checks drain the pool. Missing, stale, conflicting or
+unreadable observations return `None`, not zero or the last known value.
+
+Compare snapshots before upload, after repeated scans and after release.
+`vram_bytes`, `gtt_bytes` and `cpu_bytes` are separate resident counters for
+**one DRM client**, including any unrelated buffers it owns. They do not
+measure process RSS, identify individual OpenCL allocations or change
+`stats()['dedicated_bytes']`, admission or routing. Never add duplicate
+observations of a shared client. Use independent host memory measurements
+to evaluate whether releasing the application's copy actually saved RAM.
+
+Format references: [Linux DRM client statistics](https://docs.kernel.org/gpu/drm-usage-stats.html)
+and [amdgpu fdinfo implementation](https://github.com/torvalds/linux/blob/master/drivers/gpu/drm/amd/amdgpu/amdgpu_fdinfo.c).

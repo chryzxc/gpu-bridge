@@ -40,6 +40,7 @@ class Pool:
         self._dedicated = dedicated
         self._observed = None
         self._evicted = 0
+        self._client_probe = None
 
     def _stop(self):
         self._cache.disabled = True
@@ -82,6 +83,17 @@ class Pool:
     def refresh(self):
         with self._lock:
             self._refresh()
+
+    def client_residency(self):
+        """Optional observation only; never authorize a cache entry or dispatch."""
+        with self._lock:
+            if self._cache.disabled or self._client_probe is None:
+                return None
+            try:
+                return self._client_probe()
+            except Exception:
+                self._stop()
+                return None
 
     def stats(self):
         with self._lock:
@@ -190,11 +202,14 @@ class _BoundDevice:
             pattern.release()
 
 
-def lab_pool(binding, limits, sample, *, approved=False, dedicated=None):
+def lab_pool(binding, limits, sample, *, approved=False, dedicated=None, client=None):
     """Inside an already supervised lab worker only. Never bind a device here."""
     if (approved is not True or not within_lab_limits(limits)
             or binding.identity != limits.device):
         raise PermissionError('approved matching lab binding required')
+    if client is not None:
+        from residency import client_reader
+        read_client = client_reader(limits.device, client)
     guard = Guard(limits, opted_in=True)
     first = sample()
     guard.start(first, monotonic(), limits.budget)
@@ -210,5 +225,17 @@ def lab_pool(binding, limits, sample, *, approved=False, dedicated=None):
 
     backend = _BoundDevice(binding, check)
     available()
-    return Pool(backend, limits.budget, reserve=limits.reserve, available=available,
+    pool = Pool(backend, limits.budget, reserve=limits.reserve, available=available,
                 dedicated=dedicated)
+    if client is not None:
+        def observe():
+            check()
+            started = monotonic()
+            reading = read_client()
+            check()
+            if not 0 <= monotonic() - started <= limits.max_age:
+                return None
+            return reading
+
+        pool._client_probe = observe
+    return pool
