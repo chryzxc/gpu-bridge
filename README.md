@@ -23,6 +23,14 @@ Repeated searches offer another opportunity. A lab worker can keep a log in a GP
 | Understand GPU storage and its limits | [Recoverable pool](docs/cache.md#recoverable-memory-pool) · [Residency accounting](docs/cache.md#client-memory-accounting) |
 | Evaluate an offload candidate | [How it works](#how-it-works) · [Safety controls](docs/trial.md) · [Qualification](docs/qualification.md) |
 
+## Multiple AI agents in a sandbox or on a server
+
+Suppose several coding agents investigate the same failed build. One looks for timeouts, another checks for missing dependencies, and a third compares screenshots. Instead of giving each agent a copy of the full log, a coordinator can [prepare it once](#search-one-input-for-several-callers), batch the searches and return match counts. The screenshot tool can submit a separate comparison.
+
+In an approved isolated lab, trusted tools running under the same Linux account can use a [shared worker](docs/shared.md). Keep separate trust groups in separate sandboxes. Any client with access to the session can stop it.
+
+GPU Bridge handles only the operations those tools submit. It doesn't run the AI models or speed up an entire sandbox. We haven't measured CPU or RAM savings for this workflow.
+
 ## Quick start
 
 Use an approved isolated environment. The default route needs Python only. Check optional imports and the FFmpeg executable without opening a device:
