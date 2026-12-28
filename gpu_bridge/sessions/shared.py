@@ -267,17 +267,19 @@ def handle(conn, session, slots):
 
 
 def serve(session):
-    slots = BoundedSemaphore(8)
-    with (
-        TemporaryDirectory(prefix="gb-") as folder,
-        socket.socket(socket.AF_UNIX) as server,
-        ThreadPoolExecutor(8) as pool,
-    ):
+    with TemporaryDirectory(prefix="gb-") as folder, socket.socket(socket.AF_UNIX) as server:
         path = os.path.join(folder, "queue")
         server.bind(path)
         server.listen(8)
-        server.settimeout(0.05)
         print(json.dumps({"socket": path}), flush=True)
+        serve_listener(session, server)
+
+
+def serve_listener(session, server):
+    """The caller owns the listener; all accepted connections drain before exit."""
+    slots = BoundedSemaphore(8)
+    with ThreadPoolExecutor(8) as pool:
+        server.settimeout(0.05)
         count = 0
         while count < 256 and not session.stop.is_set() and monotonic() < session.end:
             try:

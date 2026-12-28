@@ -1,0 +1,13 @@
+[Unit]
+Description=GPU Bridge private CPU request socket
+
+[Socket]
+ListenStream=%t/gpu-bridge/queue
+SocketMode=0600
+DirectoryMode=0700
+Backlog=8
+Accept=no
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target

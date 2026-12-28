@@ -96,6 +96,8 @@ on native CPU and CPU OpenCL, excluding generation, including worker startup.
 
 ## Automatic routing for a sandbox
 
+The optional [on-demand CPU service](docs/service.md) lets a socket manager start a worker when a participating tool connects. The repository includes user-unit templates only. Nothing starts on checkout, and this service never selects a GPU.
+
 A trusted supervisor can set `GPU_BRIDGE_SESSION` once for its child tools to the absolute socket path printed by an approved [shared session](docs/shared.md). Those tools can keep using `./gpu-bridge run` without selecting a backend for each job. No session variable means local CPU by default. `--backend native` always keeps the input local.
 
 The client sends eligible searches, byte sums, image comparisons and resizes with at least 64 KiB of input to that session. It skips known shortcuts, submits at most four jobs per invocation and shares a one-second socket deadline across them. If the broker is unavailable or rejects a job, the client finishes locally without retrying the broker. A timeout does not cancel work the broker already accepted.

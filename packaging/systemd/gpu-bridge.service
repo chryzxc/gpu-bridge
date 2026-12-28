@@ -1,0 +1,21 @@
+[Unit]
+Description=GPU Bridge on-demand native CPU worker
+Requires=gpu-bridge.socket
+After=gpu-bridge.socket
+PartOf=gpu-bridge.socket
+StartLimitIntervalSec=60
+StartLimitBurst=8
+
+[Service]
+Type=exec
+WorkingDirectory=%h/.local/share/gpu-bridge
+ExecStart=/usr/bin/python3 -E -s -B -m gpu_bridge.sessions.service
+NoNewPrivileges=yes
+UMask=0077
+MemoryMax=256M
+TasksMax=24
+CPUQuota=100%
+RuntimeMaxSec=75s
+TimeoutStopSec=3s
+KillMode=control-group
+Restart=no
