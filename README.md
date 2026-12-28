@@ -1,14 +1,16 @@
 # GPU Bridge
 
-GPU Bridge is an experimental Linux toolkit for applications that repeatedly search bytes, sum data, or compare and resize RGBA images. It gives you a CPU implementation and a way to evaluate whether moving a specific operation and its reusable data to a GPU is worth the cost.
+Your CPU can be busy running a build or analyzing logs while your GPU sits idle. Installing a GPU doesn't change how those programs run. To use it, an application needs a version of the work the GPU can do and a way to send it the data.
 
-## What problem does it solve?
+GPU Bridge is an experimental Linux toolkit that provides both for a few common tasks: searching logs, summing bytes, comparing images and resizing them. You choose which operation to hand off without rewriting the rest of your application.
 
-Imagine three checks looking for errors, warnings and retries in the same log. Starting a process for each check, copying the log repeatedly and scanning for the same words wastes work. GPU Bridge lets you **batch the checks, reuse one input and cache repeated answers**. You can do this without a GPU.
+## Where an idle GPU can help
 
-For workloads that still use too much CPU time or host memory, a supervised lab worker can keep a recoverable copy in an OpenCL buffer and search it in place. The application can release its own copy if it can reload the original. Uploads, driver allocations and CPU verification still cost time and memory. Measure the whole job before deciding whether to offload.
+Take a tool that compares two screenshots after a build. The CPU still runs the build. But each pixel can be compared with its counterpart independently, so a GPU can check many pixels at once and return a count of how many changed.
 
-**CPU by default.** Your application submits the work explicitly. GPU Bridge does not speed up an entire build, intercept unrelated processes, change swap or turn VRAM into extra system RAM. Physical GPU experiments require an approved isolated lab. No production speedup or RAM saving is established.
+Repeated searches offer another opportunity. A lab worker can keep a log in a GPU buffer and search it for new patterns without uploading the whole log each time. If the application can reload the original, it can release its own copy. This uses GPU memory (VRAM) for specific data, not as extra system RAM or swap.
+
+**The goal is to free up CPU time and RAM, not to keep the GPU busy.** For a small log, copying it to the GPU can take longer than searching it on the CPU. GPU Bridge defaults to the CPU. Physical GPU trials require an approved isolated lab, where you can compare results and measure the full cost of transfers and verification. Faster execution and lower RAM use remain unproven.
 
 | I want to… | Start here |
 | --- | --- |
