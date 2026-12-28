@@ -1,6 +1,7 @@
 """Batch input is data only. No command or path is taken from the pipe."""
 
 import json
+import os
 import shutil
 import sys
 import zlib
@@ -20,7 +21,8 @@ def register(commands):
     cmd = commands.add_parser(
         "run", allow_abbrev=False, help="read 1-64 JSON lines through EOF"
     )
-    cmd.add_argument("--backend", choices=("native", "pocl", "gpu"), default="native")
+    cmd.add_argument("--backend", choices=("auto", "native", "pocl", "gpu"),
+                     help="inherit GPU_BRIDGE_SESSION when unset; native forces local CPU")
     cmd.add_argument(
         "--approved-lab",
         action="store_true",
@@ -148,24 +150,34 @@ def dispatch(args, parser):
         elif args.command == "compare":
             report = compare(args.before, args.after)
         else:
-            if args.backend != "native" and not args.approved_lab:
-                parser.error("OpenCL requires --approved-lab")
-            if args.backend == "gpu":
-                from gpu_bridge.devices.telemetry import _slot
+            path = os.environ.get("GPU_BRIDGE_SESSION")
+            if args.backend is None:
+                args.backend = "auto" if path and not args.approved_lab else "native"
+            if args.backend == "auto":
+                if args.device is not None or args.approved_lab:
+                    parser.error("automatic clients cannot set device or lab policy")
+                from gpu_bridge.routing.automatic import route as automatic_route
 
-                _slot(args.device)
-            groups = collect(sys.stdin.buffer)
-            rows, route = execute(groups, args.backend, args.device, args.approved_lab)
-            report = {
-                "route": route,
-                "requested": args.backend,
-                "fallback": route != args.backend,
-                "results": [
-                    {"hex": v.hex()} if type(v) is bytes else v
-                    for row in rows
-                    for v in row
-                ],
-            }
+                report = automatic_route(collect(sys.stdin.buffer), path)
+            elif args.backend != "native" and not args.approved_lab:
+                parser.error("OpenCL requires --approved-lab")
+            else:
+                if args.backend == "gpu":
+                    from gpu_bridge.devices.telemetry import _slot
+
+                    _slot(args.device)
+                groups = collect(sys.stdin.buffer)
+                rows, route = execute(groups, args.backend, args.device, args.approved_lab)
+                report = {
+                    "route": route,
+                    "requested": args.backend,
+                    "fallback": route != args.backend,
+                    "results": [
+                        {"hex": v.hex()} if type(v) is bytes else v
+                        for row in rows
+                        for v in row
+                    ],
+                }
     except (ValueError, KeyError, TypeError, RecursionError, zlib.error):
         parser.error("invalid input, dimensions, device or batch limit")
     except ImportError:

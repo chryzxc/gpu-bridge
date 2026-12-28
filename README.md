@@ -94,6 +94,16 @@ not proof of speedup. The hosted test compares the same captured test-runner out
 on native CPU and CPU OpenCL, excluding generation, including worker startup.
 
 
+## Automatic routing for a sandbox
+
+A trusted supervisor can set `GPU_BRIDGE_SESSION` once for its child tools to the absolute socket path printed by an approved [shared session](docs/shared.md). Those tools can keep using `./gpu-bridge run` without selecting a backend for each job. No session variable means local CPU by default. `--backend native` always keeps the input local.
+
+The client sends eligible searches, byte sums, image comparisons and resizes with at least 64 KiB of input to that session. It skips known shortcuts, submits at most four jobs per invocation and shares a one-second socket deadline across them. If the broker is unavailable or rejects a job, the client finishes locally without retrying the broker. A timeout does not cancel work the broker already accepted.
+
+`route: session` means the broker answered, **not** that a GPU ran. `mixed` means some jobs stayed local. Check each indexed receipt for the backend, route and reason. The worker still enforces its own qualification, time and device limits.
+
+Only inherit this variable within a trusted group: eligible input bytes go to the worker. A same-user socket is not tenant isolation. Clear the variable when the session expires. This does not start a service, intercept unrelated commands, change Node defaults or move process memory automatically.
+
 ## Shared sessions
 
 Use a [bounded foreground session](docs/shared.md) to submit work from multiple trusted processes and reuse search buffers. Add `--receipt` to a `send` job to see its own route, reason, server timings and client round-trip time rather than another client's latest completion. `send ... status` reports aggregate statistics and remaining GPU allowance. By default, a session groups ready jobs without waiting. For concurrent clients, `session --batch-wait-ms 1` allows a short wait for more device work. Within a group, repeated requests can reuse CPU answers without another dispatch. No background installation or automatic interception.

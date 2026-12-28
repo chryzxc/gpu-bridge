@@ -175,7 +175,7 @@ def receive(sock, *, end=None, binary=False):
     return line
 
 
-def exchange(path, request):
+def exchange(path, request, *, deadline=None):
     start = perf_counter_ns()
     if type(request) is not dict:
         raise ValueError("expected object")
@@ -184,9 +184,18 @@ def exchange(path, request):
         raise ValueError("invalid frame")
     encoded = perf_counter_ns()
     end = monotonic() + 12
+    if deadline is not None:
+        end = min(end, deadline)
     with socket.socket(socket.AF_UNIX) as sock:
         sock.settimeout(_remaining(end))
         sock.connect(path)
+        if deadline is not None:
+            # Authenticate the connected endpoint before transmitting payloads.
+            import struct
+
+            creds = sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)
+            if struct.unpack("3i", creds)[1] != os.geteuid():
+                raise PermissionError("unexpected session owner")
         sock.settimeout(_remaining(end))
         sock.sendall(frame)
         payload = receive(sock, end=end)
