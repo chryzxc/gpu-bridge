@@ -399,6 +399,16 @@ Discovery is not approval. Native execution remains the default. No physical dev
 | Model admission, cancellation, deadlines and device loss | CPU-only model in `gpu_bridge/routing/simulation.py`; no hardware access |
 | Cache disposable objects and handle device loss | [Separate cache](docs/cache.md) with a CPU OpenCL backend and simulated device loss |
 
+## Discover CPU patterns without application rules
+
+In an explicitly approved isolated Linux lab only, `./gpu-bridge discover --approved-lab --samples 10` takes a baseline and ten more snapshots one second apart. No application integration or list of executable names is needed. The command exits after 3–60 intervals; it does not start a daemon.
+
+It compares user and kernel CPU counters for the same PID and start tick in adjacent snapshots. A hot interval averages at least half a core. Three hot intervals suggest recurring work. If at least half the hot CPU time is kernel time, investigate system overhead first. Otherwise three intervals at 1.5 cores or more suggest looking for parallel regions. These thresholds are heuristics, not measured GPU break-even points.
+
+The report ranks up to 20 anonymous process profiles by CPU time in hot intervals. It includes no names, IDs, arguments or input data and saves no history. Only same-owner process directories among the first 4,096 numeric entries per scan are considered. Short-lived tasks, inaccessible processes and separate worker processes can be missed or undercounted. A process can also change programs without changing PID and start tick.
+
+`eligibility` stays `unknown`: CPU counters cannot identify an algorithm or establish that a GPU implementation would be correct or faster. Discovery never opens a GPU, intercepts calls or changes routing.
+
 ## Compare images on the CPU
 
 Each image is a `(width, height, bytes)` tuple with tightly packed RGBA8 pixels. Pass an iterable of 1–32 equally sized candidates. Each image is limited to 16,777,216 pixels. A change in any channel counts once, even if the pixel is transparent. Invalid inputs raise `ValueError`; no partial results are returned, although earlier candidates may already have been compared.

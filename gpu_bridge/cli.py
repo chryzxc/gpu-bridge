@@ -38,6 +38,9 @@ def main():
     screen.add_argument('--approved-lab', action='store_true', help='allow approved VRAM snapshots')
     commands.add_parser('route', help='read one CPU-first JSON search from stdin')
     commands.add_parser('assess', help='screen paired lab measurements offline from stdin')
+    discover = commands.add_parser('discover', allow_abbrev=False, help='rank anonymous CPU patterns')
+    discover.add_argument('--approved-lab', required=True, action='store_true')
+    discover.add_argument('--samples', type=int, choices=range(3, 61), default=10, metavar='3-60')
     hot = commands.add_parser('hotspots', allow_abbrev=False, help='rank visible Linux processes')
     hot.add_argument('--approved-lab', required=True, action='store_true')
     hot.add_argument('--samples', type=int, default=1, choices=range(1, 61), metavar='1-60')
@@ -51,6 +54,13 @@ def main():
         return
     if args.command in ('doctor', 'run', 'compare', 'logs'):
         dispatch(args, parser)
+        return
+    if args.command == 'discover':
+        from gpu_bridge.api.discovery import observe
+        try:
+            print(json.dumps(observe(args.samples)))
+        except (OSError, ValueError):
+            parser.error('Linux counter sampling unavailable')
         return
     if args.command == 'hotspots':
         from gpu_bridge.api.workloads import hotspots
