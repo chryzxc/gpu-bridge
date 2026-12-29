@@ -49,7 +49,7 @@ def main():
     if args.command in ('session', 'send'):
         shared.dispatch(args, parser)
         return
-    if args.command in ('doctor', 'run', 'compare'):
+    if args.command in ('doctor', 'run', 'compare', 'logs'):
         dispatch(args, parser)
         return
     if args.command == 'hotspots':

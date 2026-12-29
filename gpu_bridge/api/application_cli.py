@@ -10,7 +10,7 @@ from importlib.util import find_spec
 from pathlib import Path
 from time import monotonic, perf_counter_ns
 
-from gpu_bridge.routing.warm import MAX, OPS, Job, exact, native, native_group
+from gpu_bridge.routing.warm import MAX, OPS, Job, exact, native_group
 from gpu_bridge.routing.warm_io import parse_job
 
 
@@ -30,10 +30,14 @@ def register(commands):
     )
     cmd.add_argument("--device", help="approved canonical PCI address (GPU only)")
     compare = commands.add_parser(
-        "compare", help="compare two PNG files exactly on CPU"
+        "compare", help="compare two PNG files with optional session routing"
     )
     compare.add_argument("before")
     compare.add_argument("after")
+    logs = commands.add_parser("logs", allow_abbrev=False, help="count overlapping literals on stdin")
+    logs.add_argument("patterns", nargs="+")
+    for adapter in (logs, compare):
+        adapter.add_argument("--native", action="store_true", help="keep input in this process")
 
 
 def doctor():
@@ -48,8 +52,11 @@ def doctor():
     }
 
 
-def compare(before, after):
+def compare(before, after, session_path=None):
     from PIL import Image
+    from gpu_bridge.api.stream_jobs import Jobs
+
+    jobs = Jobs(session_path)
 
     with ExitStack() as stack:
         images = []
@@ -73,9 +80,9 @@ def compare(before, after):
         for y in range(0, a.height, stride):
             box = (0, y, a.width, min(a.height, y + stride))
             left, right = (im.crop(box).convert("RGBA").tobytes() for im in images)
-            count += native(Job("diff", left, right))
+            count += jobs.submit(Job("diff", left, right))
         return {
-            "route": "native",
+            **jobs.summary(),
             "different_pixels": count,
             "pixels": a.width * a.height,
             "identical": not count,
@@ -147,8 +154,14 @@ def dispatch(args, parser):
     try:
         if args.command == "doctor":
             report = doctor()
-        elif args.command == "compare":
-            report = compare(args.before, args.after)
+        elif args.command in ("compare", "logs"):
+            path = None if args.native else os.environ.get("GPU_BRIDGE_SESSION")
+            if args.command == "compare":
+                report = compare(args.before, args.after, path)
+            else:
+                from gpu_bridge.api.stream_jobs import logs
+
+                report = logs(sys.stdin.buffer, args.patterns, path)
         else:
             path = os.environ.get("GPU_BRIDGE_SESSION")
             if args.backend is None:

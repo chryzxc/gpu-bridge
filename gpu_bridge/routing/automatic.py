@@ -22,10 +22,11 @@ def trusted(path):
         return False
 
 
-def route(groups, path):
+def route(groups, path, *, deadline=None):
     enabled = trusted(path)
     failed = not enabled
-    deadline = monotonic() + 1.0
+    limit = monotonic() + 1.0
+    deadline = limit if deadline is None else min(deadline, limit)
     results = []
     receipts = []
     for group in groups:

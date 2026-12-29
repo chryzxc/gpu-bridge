@@ -47,7 +47,20 @@ printf '%s\n' '{"op":"sum","data":"0102"}' '{"op":"auto","data":"616161","keys":
 
 For repeated searches, put requests for the same bytes next to each other. CPU verification scans each distinct pattern once per identical input within a four-job group. RGBA comparison skips equal blocks and resize copies repeated output rows. Within each four-job OpenCL group the engine combines adjacent searches with up to 16 distinct patterns, preserving duplicates and result order. It builds only the kernel families needed. This saves launches, not the independent CPU verification. `tests/test_fusion.py` compares separate and fused CPU OpenCL searches with separate and grouped native CPU searches. Its eight warm rounds rotate the order and check all four paths against known counts. These timings exclude startup and do not measure physical GPU or whole-application performance.
 
-`compare` uses Pillow and the CPU. It counts differing converted 8-bit RGBA pixels, including alpha, and returns `identical`, `different_pixels` and `pixels`. A difference is a valid result, not a command failure. Use equal-size, single-frame PNGs up to 9 million pixels, 8192 pixels per side and 40 MiB per file. Comparison is tiled; the decoder can still hold both images in memory.
+### Streaming logs and screenshots
+
+```sh
+./gpu-bridge logs ERROR WARN retry < build.log
+./gpu-bridge compare before.png after.png
+```
+
+`logs` reads stdin through EOF in 256 KiB blocks and returns `counts` in argument order. Supply 1–16 literal UTF-8 patterns of 1–32 bytes each. Matches can overlap or cross block boundaries. Only the last 31 bytes or fewer carry over. The report omits log text, patterns and image paths.
+
+Both commands inherit `GPU_BRIDGE_SESSION` when configured. Eligible blocks or raw image tiles go to that trusted session, not the file paths. **Use `--native` to keep all input in the client.** Without a session, processing stays local. Each command allows at most four session requests and one second of cumulative routing time, excluding waits for new input. After a connection failure the remaining jobs stay local. These limits do not cap how much stdin the command can read.
+
+`jobs` lists the first 256 blocks or tiles in order, including their route, reason and any worker receipt. `job_count` and `omitted_jobs` cover longer streams. `mixed` means the client and worker both handled jobs. A receipt with `backend: native` is CPU work, not GPU acceleration.
+
+`compare` decodes PNGs locally with Pillow. It counts differing converted 8-bit RGBA pixels, including alpha, and returns `identical`, `different_pixels` and `pixels`. A difference is a valid result, not a command failure. Use equal-size, single-frame PNGs up to 9 million pixels, 8192 pixels per side and 40 MiB per file. Comparison is tiled; the decoder can still hold both images in memory.
 
 In an approved isolated CPU lab, add `--backend pocl --approved-lab` to `run` for verified CPU OpenCL. For **separately approved disposable GPU labs only**, follow [the lab checklist](docs/trial.md), including an external five-second process-group watchdog. Use `run --backend gpu --approved-lab --device PCI_ADDRESS` with the exact canonical slot. This is not the limited local check. One invocation uses one supervised session with a four-second internal budget and at most 1 MiB combined inputs, patterns and resized output. Both OpenCL paths accept only `sum`, `diff`, `resize` and `search` after inference. A rejected result can return the native answer; failed admission, telemetry loss or deadline expiry can instead stop the command. No service is installed and no hardware speedup is assumed.
 
