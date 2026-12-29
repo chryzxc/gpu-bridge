@@ -40,6 +40,7 @@ def main():
     commands.add_parser('assess', help='screen paired lab measurements offline from stdin')
     discover = commands.add_parser('discover', allow_abbrev=False, help='rank anonymous CPU patterns')
     discover.add_argument('--approved-lab', required=True, action='store_true')
+    discover.add_argument('--learn', action='store_true', help='remember anonymous CPU baselines')
     discover.add_argument('--samples', type=int, choices=range(3, 61), default=10, metavar='3-60')
     hot = commands.add_parser('hotspots', allow_abbrev=False, help='rank visible Linux processes')
     hot.add_argument('--approved-lab', required=True, action='store_true')
@@ -58,9 +59,9 @@ def main():
     if args.command == 'discover':
         from gpu_bridge.api.discovery import observe
         try:
-            print(json.dumps(observe(args.samples)))
-        except (OSError, ValueError):
-            parser.error('Linux counter sampling unavailable')
+            print(json.dumps(observe(args.samples, learn=args.learn)))
+        except (OSError, ValueError, RuntimeError):
+            parser.error('counter sampling or private history unavailable')
         return
     if args.command == 'hotspots':
         from gpu_bridge.api.workloads import hotspots

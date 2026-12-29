@@ -405,9 +405,19 @@ In an explicitly approved isolated Linux lab only, `./gpu-bridge discover --appr
 
 It compares user and kernel CPU counters for the same PID and start tick in adjacent snapshots. A hot interval averages at least half a core. Three hot intervals suggest recurring work. If at least half the hot CPU time is kernel time, investigate system overhead first. Otherwise three intervals at 1.5 cores or more suggest looking for parallel regions. These thresholds are heuristics, not measured GPU break-even points.
 
-The report ranks up to 20 anonymous process profiles by CPU time in hot intervals. It includes no names, IDs, arguments or input data and saves no history. Only same-owner process directories among the first 4,096 numeric entries per scan are considered. Short-lived tasks, inaccessible processes and separate worker processes can be missed or undercounted. A process can also change programs without changing PID and start tick.
+The report ranks up to 20 anonymous process profiles by CPU time in hot intervals. It includes no names, IDs, arguments or input data and saves no history by default. Only same-owner process directories among the first 4,096 numeric entries per scan are considered. Short-lived tasks, inaccessible processes and separate worker processes can be missed or undercounted. A process can also change programs without changing PID and start tick.
 
 `eligibility` stays `unknown`: CPU counters cannot identify an algorithm or establish that a GPU implementation would be correct or faster. Discovery never opens a GPU, intercepts calls or changes routing.
+
+### Behavioral fingerprints and optional learning
+
+Discovery groups similar behavior across processes before applying the display limit. `opportunities` ranks groups for investigation, **not automated dispatch**. The same program can change groups; different algorithms can share a fingerprint. No program names or operation lists are used.
+
+A signal counts when present in at least half a process's valid intervals: CPU use of at least half a core, at least 1,000 minor plus major page faults per second, or at least 250 ms of block I/O delay per second. The CPU class distinguishes user and kernel time. Concurrent signal types in the observation period give `mixed`. `wide` means at least 1.5 cores in at least half the intervals. Page faults do not establish memory bandwidth or pressure; delay accounting may be unavailable or zero. Quiet work can go unclassified.
+
+In the same approved isolated lab, add `--learn` to `discover` to remember the last 32 complete scans in `~/.gpu-bridge-patterns/history.json`. Each stores only bucket labels and mean cores (CPU seconds divided by summed process observation seconds), once per group with at least one process observed for three valid intervals. Empty scans age out old observations. A scan hitting the process limit skips learning. No history is read without the flag. A locked, malformed or insecure store fails closed.
+
+`baseline_cores` is the median of matching prior scan means, excluding the current scan. Confidence describes repetition only: low below three valid windows for the longest observed member, medium otherwise, high after three matching prior scans with sufficient current evidence. Priority weights current CPU seconds by `1 + prior_runs / 32` and discounts low confidence to one quarter. No GPU performance, speedup or correctness is inferred.
 
 ## Compare images on the CPU
 
