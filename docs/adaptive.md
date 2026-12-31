@@ -41,3 +41,27 @@ Use a single owning thread and a trusted ordinary module with no `sum` override.
 `session --events` and an explicitly configured CPU service with `GPU_BRIDGE_EVENTS=1` emit JSON lines on stderr for completed router jobs, even without client receipts. This does not change the shared protocol. Existing sessions **always** return CPU references; checked device work is not a direct offload. Rejected frames, cancelled futures, client-local fallbacks and unrelated applications are outside this stream. Service events can be retained in the user journal; configure restricted retention separately. No input bytes, patterns, results, paths, source labels or exception messages are included. Sizes and timing are still sensitive.
 
 Use `operation-report` on one trusted stream per runtime. Counts distinguish `route` (answer source), `backend` (configured experiment), `checked` (successful reference comparison), and `reason`. Only direct `gpu` answers count as physical offloads; `pocl` is CPU. Session batch time repeats across peers; do not sum it. `total_ns` excludes event output and outer application I/O. `at_ns` is wall time. Sequence gaps or resets flag incomplete/mixed streams; a missing tail cannot be inferred. The report is not authentication or proof of speedup. Compare complete application runs on identical inputs before claiming savings. No data means unknown workload coverage.
+
+## Pressure and memory experiments
+
+In an approved isolated lab, pass `observe=callback` to `Adaptive`. Return a dict with
+`at` (monotonic seconds), `cpu` and `gpu` (busy percentages), `ram` (available
+percentage), `free` (free device bytes), and `opportunities` from discovery.
+Supply fresh counters, not a cached timestamp refreshed after the fact. Unknown,
+stale or pressured readings veto dispatch. Below 50% CPU, recurring high-confidence
+user CPU activity can justify calibration, never promotion by itself. An omitted
+callback leaves the original lab policy intact. `paired_delta_ns` compares native
+wall time with dispatch, not CPU saved; calibration performs both operations.
+
+`gpu_bridge.memory.pages.Pages(pool, file)` borrows a pool and duplicates the
+file descriptor. Use a flushed, immutable regular file and one owner. Within the
+context call `read(offset, length)` for up to 1 MiB. Changes detected by file
+metadata or recovery digest checks raise an error. Close the pool separately to
+release retained buffers. This does not add system RAM or ensure dedicated residency.
+
+`assess --memory` extends the offline qualification format. Every pair must also
+include `native_rss`, `routed_rss` (positive peak resident bytes across equivalent
+process scopes), `dedicated` (positive verified dedicated bytes for this workload),
+and `recovered: true` after a successful recovery check. RSS must fall on every pair.
+Supply independently collected evidence; the command cannot authenticate provenance
+or grant device access. CPU emulation is not physical qualification.

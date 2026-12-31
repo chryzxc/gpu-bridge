@@ -37,7 +37,8 @@ def main():
     screen.add_argument('--samples', type=int, default=1, help='1-60 samples, one second apart')
     screen.add_argument('--approved-lab', action='store_true', help='allow approved VRAM snapshots')
     commands.add_parser('route', help='read one CPU-first JSON search from stdin')
-    commands.add_parser('assess', help='screen paired lab measurements offline from stdin')
+    assess = commands.add_parser('assess', help='screen paired lab measurements offline from stdin')
+    assess.add_argument('--memory', action='store_true')
     discover = commands.add_parser('discover', allow_abbrev=False, help='rank anonymous CPU patterns')
     discover.add_argument('--approved-lab', required=True, action='store_true')
     discover.add_argument('--watch', action='store_true', help='repeat until interrupted')
@@ -83,7 +84,7 @@ def main():
         import sys
         from gpu_bridge.routing.warm_report import read_report
         try:
-            report = read_report(sys.stdin.buffer)
+            report = read_report(sys.stdin.buffer, memory=args.memory)
         except (ValueError, RecursionError, OSError):
             parser.error('invalid or oversized measurement report')
         print(json.dumps(report))

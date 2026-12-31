@@ -42,6 +42,7 @@ def report(source):
                     or type(seq) is not int or seq < 1 or type(row['checked']) is not bool
                     or type(reason) is not str or reason not in {
                         'candidate', 'unsupported', 'small', 'shortcut', 'disabled', 'expired',
+                        'unobserved', 'idle', 'pressure',
                         'budget', 'not-faster', 'fallback', 'calibration', 'recheck', 'qualified',
                         'failed', 'fault', 'native-only', 'reused', 'stopped'}
                     or route not in ('cpu', 'error', 'pocl', 'gpu')

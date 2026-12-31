@@ -12,9 +12,33 @@ from gpu_bridge.sessions.shared_protocol import MAX_SECONDS, _valid_result
 from gpu_bridge.sessions.shared_worker import Worker, child
 
 
+def admission(observe, size):
+    """An observation may veto a dispatch but cannot grant device access."""
+    try:
+        s = observe()
+        if type(s['at']) not in (float, int) or not 0 <= monotonic() - s['at'] <= .5:
+            return 'unobserved'
+        if any(type(s[k]) not in (float, int) or not 0 <= s[k] <= 100
+               for k in ('cpu', 'ram', 'gpu')) or type(s['free']) is not int:
+            return 'unobserved'
+        if s['ram'] < 20 or s['gpu'] >= 80 or s['free'] < (2 << 30) + size:
+            return 'pressure'
+        patterns = s['opportunities']
+        if type(patterns) is not list or len(patterns) > 64:
+            return 'unobserved'
+        if s['cpu'] < 50 and not any(
+                p['classification'] == 'user-cpu' and p['confidence'] == 'high'
+                and type(p['prior_runs']) is int and p['prior_runs'] >= 3 for p in patterns):
+            return 'idle'
+    except Exception:
+        return 'unobserved'
+    return None
+
+
 class Adaptive:
     def __init__(self, *, backend='native', approved=False, device=None,
-                 promote=False, events=None):
+                 promote=False, events=None, observe=None):
+        self.observe = observe
         if backend not in MAX_SECONDS or type(promote) is not bool:
             raise ValueError('invalid policy')
         if backend != 'native' and approved is not True:
@@ -122,7 +146,9 @@ class Adaptive:
         elif self.worker.budget and not self.worker.budget.fits(job.device_bytes):
             reason = 'budget'
         else:
-            return self._candidate(job, row)
+            reason = admission(self.observe, job.device_bytes) if self.observe is not None else None
+            if reason is None:
+                return self._candidate(job, row)
         row['reason'] = reason
         result, row['cpu_ns'] = self._reference(job)
         return result
@@ -181,5 +207,6 @@ class Adaptive:
         if not cold:
             samples.append((cpu, elapsed))
         self.buckets[key] = samples, 0
-        row.update(reason='recheck' if ready else 'calibration', checked=True)
+        row.update(reason='recheck' if ready else 'calibration', checked=True,
+                   paired_delta_ns=cpu - elapsed)
         return reference

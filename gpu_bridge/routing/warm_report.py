@@ -98,7 +98,35 @@ def release_gate(sessions):
     return review(sessions)["eligible"]
 
 
-def read_report(stream):
+def review_memory(sessions):
+    """Require recovery, dedicated residency and lower RSS on every timed pair."""
+    reject = {'eligible': False, 'reasons': ['memory-evidence'], 'sessions': []}
+    if type(sessions) not in (list, tuple) or not 3 <= len(sessions) <= 100:
+        return reject
+    extra = {'native_rss', 'routed_rss', 'dedicated', 'recovered'}
+    clean = []
+    for session in sessions:
+        if type(session) is not dict:
+            return reject
+        stripped = session.copy()
+        for phase in ('cold', 'warm'):
+            rows = session.get(phase)
+            if type(rows) not in (list, tuple) or not 30 <= len(rows) <= 10000:
+                return reject
+            stripped[phase] = []
+            for row in rows:
+                if (type(row) is not dict or row.keys() != ORDERED | extra
+                        or row['recovered'] is not True
+                        or any(type(row[k]) is not int or not 0 < row[k] < 2**63
+                               for k in ('native_rss', 'routed_rss', 'dedicated'))
+                        or row['routed_rss'] >= row['native_rss']):
+                    return reject
+                stripped[phase].append({k: row[k] for k in ORDERED})
+        clean.append(stripped)
+    return review(clean)
+
+
+def read_report(stream, *, memory=False):
     from gpu_bridge.routing.warm_io import decode_request
 
     limit = 4 << 20
@@ -108,4 +136,4 @@ def read_report(stream):
     request = decode_request(data.decode("utf-8"))
     if request.keys() != {"sessions"}:
         raise ValueError("expected sessions")
-    return review(request["sessions"])
+    return (review_memory if memory else review)(request["sessions"])
