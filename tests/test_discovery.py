@@ -4,6 +4,7 @@ import os
 import subprocess
 import sys
 import unittest
+from contextlib import nullcontext
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
@@ -18,7 +19,7 @@ class Discovery(unittest.TestCase):
         proc.O_RDONLY, proc.O_DIRECTORY, proc.O_NOFOLLOW = os.O_RDONLY, os.O_DIRECTORY, os.O_NOFOLLOW
         # Freeze enumeration before the PID replacement mutates the directory.
         with os.scandir(root) as entries:
-            proc.scandir.return_value.__enter__.return_value = list(entries)
+            proc.scandir.return_value = nullcontext(list(entries))
         proc.getpid.return_value = 1
         proc.getuid.return_value = uid
         return proc
