@@ -8,7 +8,7 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
 from tempfile import TemporaryDirectory
 from threading import BoundedSemaphore
-from time import monotonic, perf_counter_ns
+from time import monotonic, perf_counter_ns, time_ns
 
 from gpu_bridge.sessions.shared_protocol import MAX_SECONDS, checked_reply, p95_index, submission
 from gpu_bridge.sessions.shared_worker import Worker, child
@@ -28,6 +28,7 @@ class Session:
         target=child,
         timeout=8,
         batch_wait_ms=0,
+        events=None,
     ):
         if (
             type(backend) is not str or backend not in MAX_SECONDS
@@ -44,6 +45,8 @@ class Session:
         self.end = monotonic() + seconds
         self.worker = Worker(backend, device, self.end, target, timeout)
         self.open_ns = None
+        self.events = events
+        self.sequence = self.dropped = 0
         self.stop = self.worker.cancelled
         budget = self.worker.budget
         self.router = Router(
@@ -56,7 +59,20 @@ class Session:
             cancelled=self.stop,
             fault=self.worker.fault,
             end=self.end,
+            observer=self._event if events is not None else None,
         )
+
+    def _event(self, rec):
+        self.sequence += 1
+        row = {key: rec[key] for key in ('op', 'bytes', 'reason', 'cpu_ns', 'queue_ns', 'total_ns')}
+        row.update(event='operation', sequence=self.sequence, at_ns=time_ns(),
+                   backend=self.worker.backend, checked=rec['route'] == 'verified',
+                   route='cpu', batch=rec.get('batch'), batch_dispatch_ns=rec.get('device_ns'),
+                   dropped_before=self.dropped, cpu_saved_ns=None)
+        try:
+            print(json.dumps(row), file=self.events, flush=True)
+        except Exception:
+            self.dropped += 1
 
     def open(self):
         start = perf_counter_ns()
@@ -302,6 +318,7 @@ def register(commands):
         help="wait up to 0-4 ms for device peers; default: drain ready jobs only",
     )
     s.add_argument("--device")
+    s.add_argument("--events", action="store_true", help="completion JSONL on stderr")
     s.add_argument("--approved-lab", action="store_true")
     c = commands.add_parser("send", allow_abbrev=False)
     c.add_argument("path")
@@ -320,6 +337,7 @@ def dispatch(args, parser):
                 approved=args.approved_lab,
                 seconds=args.seconds,
                 batch_wait_ms=args.batch_wait_ms,
+                events=sys.stderr if args.events else None,
                 device=args.device,
             ) as session:
                 serve(session)

@@ -51,16 +51,18 @@ class Jobs:
                     job_count=self.total, omitted_jobs=self.total - len(self.rows))
 
 
-def logs(stream, patterns, path):
+def logs(stream, patterns, path, *, runtime=None):
     keys = tuple(key.encode('utf-8') for key in patterns)
     if not 1 <= len(keys) <= 16 or any(not 1 <= len(k) <= 32 for k in keys):
         raise ValueError('invalid patterns')
-    jobs = Jobs(path)
+    jobs = Jobs(path) if runtime is None else runtime
     overlap = max(map(len, keys)) - 1
     prefix = b''
     size = 0
     totals = [0] * len(keys)
-    while block := stream.read(256 * 1024):
+    # Fit cold start, three warm samples and a direct turn within 1 MiB.
+    chunk = (96 if runtime is not None else 256) * 1024
+    while block := stream.read(chunk):
         size += len(block)
         data = prefix + block
         counts = jobs.submit(Job('search', data, keys=keys))

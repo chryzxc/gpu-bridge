@@ -40,6 +40,7 @@ def main():
     commands.add_parser('assess', help='screen paired lab measurements offline from stdin')
     discover = commands.add_parser('discover', allow_abbrev=False, help='rank anonymous CPU patterns')
     discover.add_argument('--approved-lab', required=True, action='store_true')
+    discover.add_argument('--watch', action='store_true', help='repeat until interrupted')
     discover.add_argument('--learn', action='store_true', help='remember anonymous CPU baselines')
     discover.add_argument('--samples', type=int, choices=range(3, 61), default=10, metavar='3-60')
     hot = commands.add_parser('hotspots', allow_abbrev=False, help='rank visible Linux processes')
@@ -49,7 +50,12 @@ def main():
     register(commands)
     from gpu_bridge.sessions import shared
     shared.register(commands)
+    from gpu_bridge.api import live
+    live.register(commands)
     args = parser.parse_args()
+    if args.command in ('adaptive', 'operation-report'):
+        live.dispatch(args, parser)
+        return
     if args.command in ('session', 'send'):
         shared.dispatch(args, parser)
         return
@@ -59,7 +65,12 @@ def main():
     if args.command == 'discover':
         from gpu_bridge.api.discovery import observe
         try:
-            print(json.dumps(observe(args.samples, learn=args.learn)))
+            while True:
+                print(json.dumps(observe(args.samples, learn=args.learn)), flush=True)
+                if not args.watch:
+                    break
+        except KeyboardInterrupt:
+            return
         except (OSError, ValueError, RuntimeError):
             parser.error('counter sampling or private history unavailable')
         return

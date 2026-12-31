@@ -22,7 +22,8 @@ def main():
                     or not server.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN)
                     or server.getsockname() != str(path)):
                 return 2
-            with Session(backend="native", seconds=60) as session:
+            events = sys.stderr if os.environ.get('GPU_BRIDGE_EVENTS') == '1' else None
+            with Session(backend="native", seconds=60, events=events) as session:
                 serve_listener(session, server)
     except (OSError, ValueError):
         return 1

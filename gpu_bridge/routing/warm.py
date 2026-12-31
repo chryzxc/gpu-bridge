@@ -264,7 +264,9 @@ class Router:
         fault=None,
         end=float("inf"),
         fits=None,
+        observer=None,
     ):
+        self.observer = observer
         self.fits, self.fault = fits, fault
         self.cancelled, self.end = cancelled, end
         self.retain = retain
@@ -486,4 +488,9 @@ class Router:
         rec["total_ns"] = perf_counter_ns() - stamp
         f.receipt = rec.copy()
         self.history.append(rec)
+        if self.observer is not None:
+            try:
+                self.observer(rec.copy())
+            except Exception:
+                pass  # Optional observation must not strand a future.
         f.set_result(result)

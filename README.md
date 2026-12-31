@@ -4,6 +4,8 @@ Your CPU can be busy running a build or analyzing logs while your GPU sits idle.
 
 GPU Bridge is an experimental Linux toolkit that provides both for a few common tasks: searching logs, summing bytes, comparing images and resizing them. You choose which operation to hand off without rewriting the rest of your application.
 
+[Adaptive lab routing and live events](docs/adaptive.md) can infer operations from input shape, capture module-local Python byte sums, and switch from checked trials to sampled verification in an explicitly approved experiment. It does not intercept unrelated programs or enable the installed CPU service to use a GPU.
+
 [Architecture and folder guide](docs/architecture.md) · [Quick start](#quick-start) · [Shared sessions](#shared-sessions)
 
 ## Where an idle GPU can help

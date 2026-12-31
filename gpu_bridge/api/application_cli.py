@@ -52,11 +52,11 @@ def doctor():
     }
 
 
-def compare(before, after, session_path=None):
+def compare(before, after, session_path=None, *, runtime=None):
     from PIL import Image
     from gpu_bridge.api.stream_jobs import Jobs
 
-    jobs = Jobs(session_path)
+    jobs = Jobs(session_path) if runtime is None else runtime
 
     with ExitStack() as stack:
         images = []
