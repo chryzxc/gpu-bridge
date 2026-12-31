@@ -47,6 +47,9 @@ class Adaptive:
             if type(device) is not str:
                 raise ValueError('exact device required')
             _slot(device)
+            if observe is None:
+                from gpu_bridge.routing.pressure import LinuxPressure
+                self.observe = LinuxPressure(device)
         elif device is not None or (backend == 'native' and promote):
             raise ValueError('unexpected device or promotion')
         self.backend, self.promote = backend, promote
@@ -176,6 +179,13 @@ class Adaptive:
             if cold:
                 self.worker.start()
                 self.started = True
+            if cold and self.backend == 'gpu':
+                veto = admission(self.observe, job.device_bytes)
+                if veto is not None:
+                    row.update(reason=veto, cold=True, startup_ns=perf_counter_ns() - start)
+                    if direct:
+                        reference, row['cpu_ns'] = self._reference(job)
+                    return reference
             values = self.worker.run([job])
             if type(values) is not list or len(values) != 1:
                 raise ValueError('invalid batch')

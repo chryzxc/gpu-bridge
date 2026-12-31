@@ -49,8 +49,11 @@ In an approved isolated lab, pass `observe=callback` to `Adaptive`. Return a dic
 percentage), `free` (free device bytes), and `opportunities` from discovery.
 Supply fresh counters, not a cached timestamp refreshed after the fact. Unknown,
 stale or pressured readings veto dispatch. Below 50% CPU, recurring high-confidence
-user CPU activity can justify calibration, never promotion by itself. An omitted
-callback leaves the original lab policy intact. `paired_delta_ns` compares native
+user CPU activity can justify calibration, never promotion by itself. For an approved GPU stream, omitting the callback now reads Linux CPU deltas,
+available memory, and the selected device's temperature, headroom and busy counter.
+The first dispatch is checked again after startup. A missing busy counter or an
+unusable reading keeps the operation on CPU. Without discovery history the default
+requires at least 50% CPU activity. PoCL and native modes do not open device counters. `paired_delta_ns` compares native
 wall time with dispatch, not CPU saved; calibration performs both operations.
 
 `gpu_bridge.memory.pages.Pages(pool, file)` borrows a pool and duplicates the
