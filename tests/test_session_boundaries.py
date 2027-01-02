@@ -1119,6 +1119,8 @@ class Boundaries(unittest.TestCase):
                     target.assert_not_called()
                     pipe.close.assert_called_once()
             early = Mock()
+            early.poll.return_value = True
+            early.recv_bytes.return_value = b"G"
             _start_child(target, early, "gpu", slot, 3, guard)
             target.assert_called_once_with(early, "gpu", slot)
 

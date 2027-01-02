@@ -6,13 +6,15 @@ import tempfile
 import threading
 import unittest
 from concurrent.futures import Future
+from contextlib import contextmanager
 from time import monotonic
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from gpu_bridge.routing.warm import Job, JobFuture, Router, native
 from gpu_bridge.sessions.service import supervisor
 from gpu_bridge.sessions.shared import Session, serve_listener
 from gpu_bridge.sessions.shared_protocol import _valid_receipt, _valid_status
+from gpu_bridge.sessions.shared_worker import Worker, _start_child
 
 
 def sample(gpu=0):
@@ -20,6 +22,85 @@ def sample(gpu=0):
 
 
 class LabReview(unittest.TestCase):
+    def test_batch_acceptance_serializes_with_cancel_and_fault(self):
+        class Engine:
+            def run(self, jobs):
+                return [native(job) for job in jobs]
+            def close(self):
+                pass
+
+        for ordering in ('cancel-first', 'fault-first', 'accept-first'):
+            with self.subTest(ordering=ordering), Session('pocl', approved=True, seconds=10,
+                                                            verified_result=True) as session:
+                router = session.router
+                router.factory = Engine
+                real_acceptance = session.worker.acceptance
+
+                @contextmanager
+                def acceptance():
+                    if ordering == 'cancel-first':
+                        session.cancel()
+                    elif ordering == 'fault-first':
+                        session.worker.abort()
+                    with real_acceptance():
+                        yield
+
+                router.acceptance = acceptance
+                jobs = [Job('sum', b'a' * 65536), Job('sum', b'b' * 65536)]
+                group = [(job, JobFuture(), 'fixture', 0) for job in jobs]
+                if ordering == 'accept-first':
+                    # Future callbacks must run outside the worker state lock;
+                    # stop after the first publication cannot split the batch.
+                    group[0][1].add_done_callback(lambda future: session.cancel())
+                router._process(group)
+                for job, future, _, _ in group:
+                    self.assertEqual(future.result(1), native(job))
+                    self.assertEqual(future.receipt['route'],
+                                     'verified' if ordering == 'accept-first' else 'cpu')
+                if ordering != 'accept-first':
+                    self.assertFalse(router.policy.times)
+
+    def test_spawn_cancellation_denies_child_permission(self):
+        worker = Worker('pocl', None, monotonic() + 10, Mock(), 5)
+        with patch('gpu_bridge.sessions.shared_worker.mp.get_context') as context:
+            parent, child_pipe = Mock(), Mock()
+            context.return_value.Pipe.return_value = (parent, child_pipe)
+            proc = context.return_value.Process.return_value
+            proc.pid = None
+            proc.start.side_effect = worker.cancel
+            with self.assertRaises(TimeoutError):
+                worker.start()
+            proc.start.assert_called_once()
+            parent.send_bytes.assert_not_called()
+            self.assertTrue(worker.cancelled.is_set())
+
+    def test_child_requires_timely_explicit_permission(self):
+        for response in ('timeout', 'eof', 'invalid'):
+            with self.subTest(response=response):
+                pipe, target = Mock(), Mock()
+                pipe.poll.return_value = response != 'timeout'
+                if response == 'eof':
+                    pipe.recv_bytes.side_effect = EOFError()
+                else:
+                    pipe.recv_bytes.return_value = b'N'
+                _start_child(target, pipe, 'pocl', None, monotonic() + 1, None)
+                target.assert_not_called()
+                pipe.close.assert_called_once()
+
+        pipe, target = Mock(), Mock()
+        pipe.poll.return_value = True
+        pipe.recv_bytes.return_value = b'G'
+        _start_child(target, pipe, 'pocl', None, monotonic() + 1, None)
+        target.assert_called_once_with(pipe, 'pocl', None)
+
+        with patch('gpu_bridge.sessions.shared_worker.monotonic', side_effect=(1, 2)):
+            pipe, target = Mock(), Mock()
+            pipe.poll.return_value = True
+            pipe.recv_bytes.return_value = b'G'
+            _start_child(target, pipe, 'pocl', None, 2, None)
+            target.assert_not_called()
+            pipe.close.assert_called_once()
+
     def test_supervisor_eof_cancels(self):
         with Session('native', seconds=10) as session:
             read_fd, write_fd = os.pipe()

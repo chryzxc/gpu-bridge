@@ -19,6 +19,17 @@ def _start_child(target, pipe, backend, slot, deadline, guard):
     if now >= deadline or (backend == "gpu" and (guard is None or not guard.permits_launch(now))):
         pipe.close()
         return
+    try:
+        if not pipe.poll(max(0, deadline - now)) or pipe.recv_bytes() != b"G":
+            pipe.close()
+            return
+    except (EOFError, OSError):
+        pipe.close()
+        return
+    now = monotonic()
+    if now >= deadline or (backend == "gpu" and (guard is None or not guard.permits_launch(now))):
+        pipe.close()
+        return
     target(pipe, backend, slot)
 
 
@@ -200,6 +211,10 @@ class Worker:
         with self._checked(before_sample=before_sample):
             pass
 
+    def acceptance(self):
+        """Serialize a whole batch's acceptance with cancellation and faults."""
+        return self._checked()
+
     def abort(self):
         with self._state:
             self.fault.set()
@@ -270,6 +285,10 @@ class Worker:
                 other.close()
                 other = None
                 self.starts += 1
+                # Cancellation can run while spawn holds gate. Grant only
+                # after checking state again, serialized with cancellation.
+                with self._checked():
+                    self.pipe.send_bytes(b"G")
             self.check()
             self.timer = Thread(target=self._deadline, daemon=True)
             self.timer.start()
@@ -279,8 +298,9 @@ class Worker:
                 raise RuntimeError("worker startup")
             self.deadline = self.end
         except Exception:
-            if not self.cancelled.is_set():
-                self.fault.set()
+            with self._state:
+                if not self.cancelled.is_set():
+                    self.fault.set()
             self.close()
             raise
         finally:

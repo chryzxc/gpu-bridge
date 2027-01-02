@@ -66,6 +66,7 @@ class Session:
             observe=observe,
             verified_result=verified_result,
             min_candidate_bytes=min_candidate_bytes,
+            acceptance=self.worker.acceptance,
         )
 
     def _event(self, rec):

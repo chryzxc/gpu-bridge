@@ -3,6 +3,7 @@
 import zlib
 from collections import deque
 from concurrent.futures import Future
+from contextlib import nullcontext
 from dataclasses import dataclass
 from queue import Empty, Queue
 from threading import Lock, Thread
@@ -268,10 +269,12 @@ class Router:
         observe=None,
         verified_result=False,
         min_candidate_bytes=0,
+        acceptance=None,
     ):
         self.observer = observer
         self.observe, self.verified_result = observe, verified_result
         self.min_candidate_bytes = min_candidate_bytes
+        self.acceptance = acceptance
         self.fits, self.fault = fits, fault
         self.cancelled, self.end = cancelled, end
         self.retain = retain
@@ -486,9 +489,12 @@ class Router:
             check = getattr(self.engine, "check", None)
             if check is not None:
                 check()
-            if self._stopped() or (self.fault is not None and self.fault.is_set()):
-                raise RuntimeError("worker stopped after pressure check")
             elapsed = perf_counter_ns() - start
+            # This is the irrevocable decision for the entire batch. Worker
+            # state changes serialize here; callbacks and training run later.
+            with self.acceptance() if self.acceptance is not None else nullcontext():
+                if self._stopped() or (self.fault is not None and self.fault.is_set()):
+                    raise RuntimeError("worker stopped after pressure check")
         except Exception as exc:  # noqa: BLE001 - fail closed on backend errors
             stopped = self._stopped()
             if not stopped:
@@ -499,11 +505,7 @@ class Router:
             else:
                 self._native_batch(pending, "fallback", fallback=type(exc).__name__)
             return
-        # A reply racing stop must not qualify a route or get a verified receipt.
-        if self._stopped():
-            self._release()
-            self._native_batch(pending, "stopped")
-            return
+
         # A single dispatch is one observation, not four independent wins.
         # Compare the whole dispatch against the fastest reference per bucket.
         if not (cold and self.retain):
