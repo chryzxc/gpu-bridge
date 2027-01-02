@@ -265,8 +265,11 @@ class Router:
         end=float("inf"),
         fits=None,
         observer=None,
+        observe=None,
+        verified_result=False,
     ):
         self.observer = observer
+        self.observe, self.verified_result = observe, verified_result
         self.fits, self.fault = fits, fault
         self.cancelled, self.end = cancelled, end
         self.retain = retain
@@ -385,6 +388,13 @@ class Router:
         # Known answers neither consume a dispatch nor train a timing bucket.
         if is_shortcut(j, result):
             return "shortcut"
+        if self.observe is not None:
+            if len(j.data) < 65536:
+                return "small"
+            from gpu_bridge.routing.adaptive import admission
+            veto = admission(self.observe, selected_bytes + j.device_bytes)
+            if veto is not None:
+                return veto
         if self.policy.use(j, cpu_ns=cpu_ns):
             return "qualified"
         if self.calibrate and self.policy.explore(j, cpu_ns=cpu_ns):
@@ -439,12 +449,27 @@ class Router:
                 self.engine = self.factory()
             if self._stopped():
                 raise TimeoutError("stopped during startup")
+            if self.observe is not None:
+                from gpu_bridge.routing.adaptive import admission
+                veto = admission(self.observe, sum(t[0].device_bytes for t in pending))
+                if veto is not None:
+                    self.failed = True
+                    self._release()
+                    self._native_batch(pending, veto)
+                    return
             actual = self.engine.run([t[0] for t in pending])
-            elapsed = perf_counter_ns() - start
             if not exact(actual, [t[2] for t in pending]):
                 raise ValueError("mismatch")
             if self.fault is not None and self.fault.is_set():
                 raise RuntimeError("worker fault during dispatch")
+            if self.observe is not None:
+                veto = admission(self.observe, sum(t[0].device_bytes for t in pending))
+                if veto is not None:
+                    self.failed = True
+                    self._release()
+                    self._native_batch(pending, veto)
+                    return
+            elapsed = perf_counter_ns() - start
         except Exception as exc:  # noqa: BLE001 - fail closed on backend errors
             stopped = self._stopped()
             if not stopped:
@@ -471,13 +496,13 @@ class Router:
                     samples[key] = (job, cpu_ns)
             for job, cpu_ns in samples.values():
                 self.policy.record(job, cpu_ns, elapsed)
-        # Equal candidate rows can share a mutable list. Complete from the
-        # independent references so a callback cannot change a peer's answer.
-        for _, f, result, rec, stamp in pending:
+        # Copy mutable rows so callbacks cannot change a peer's answer.
+        for (_, f, result, rec, stamp), device_result in zip(pending, actual, strict=True):
             rec.update(
                 route="verified", batch=len(pending), cold=cold, device_ns=elapsed
             )
-            self._finish(f, result, rec, stamp)
+            answer = device_result if self.verified_result else result
+            self._finish(f, answer.copy() if type(answer) is list else answer, rec, stamp)
 
     def _native_batch(self, pending, reason, **details):
         for _, f, result, record, stamp in pending:

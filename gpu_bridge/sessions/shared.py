@@ -29,6 +29,8 @@ class Session:
         timeout=8,
         batch_wait_ms=0,
         events=None,
+        observe=None,
+        verified_result=False,
     ):
         if (
             type(backend) is not str or backend not in MAX_SECONDS
@@ -60,6 +62,8 @@ class Session:
             fault=self.worker.fault,
             end=self.end,
             observer=self._event if events is not None else None,
+            observe=observe,
+            verified_result=verified_result,
         )
 
     def _event(self, rec):

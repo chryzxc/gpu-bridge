@@ -8,8 +8,8 @@ from gpu_bridge.routing.automatic import trusted
 from gpu_bridge.sessions.shared import Session, serve_listener
 
 
-def main():
-    if (len(sys.argv) != 1 or os.environ.get("LISTEN_PID") != str(os.getpid())
+def activated(factory):
+    if (os.environ.get("LISTEN_PID") != str(os.getpid())
             or os.environ.get("LISTEN_FDS") != "1"):
         return 2
     path = Path(os.environ.get("XDG_RUNTIME_DIR", "")) / "gpu-bridge" / "queue"
@@ -22,12 +22,18 @@ def main():
                     or not server.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN)
                     or server.getsockname() != str(path)):
                 return 2
-            events = sys.stderr if os.environ.get('GPU_BRIDGE_EVENTS') == '1' else None
-            with Session(backend="native", seconds=60, events=events) as session:
+            with factory() as session:
                 serve_listener(session, server)
     except (OSError, ValueError):
         return 1
     return 0
+
+
+def main():
+    if len(sys.argv) != 1:
+        return 2
+    events = sys.stderr if os.environ.get('GPU_BRIDGE_EVENTS') == '1' else None
+    return activated(lambda: Session(backend="native", seconds=60, events=events))
 
 
 if __name__ == "__main__":

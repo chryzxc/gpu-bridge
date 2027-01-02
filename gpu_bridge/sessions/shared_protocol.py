@@ -13,7 +13,7 @@ MAX_SECONDS = MappingProxyType({"native": 60, "pocl": 60, "gpu": 4})
 
 _VERIFIED_REASONS = {"calibration", "qualified"}
 _ATTEMPT_REASONS = _VERIFIED_REASONS | {"fallback"}
-_CANDIDATE_REASONS = _ATTEMPT_REASONS | {"shortcut", "not-faster", "budget"}
+_CANDIDATE_REASONS = _ATTEMPT_REASONS | {"shortcut", "not-faster", "budget", "small", "idle", "pressure", "unobserved"}
 _REASONS = _CANDIDATE_REASONS | {"reused", "native-only", "fault", "stopped"}
 
 
@@ -130,6 +130,7 @@ def _valid_receipt(job, result, row):
         or (eligible and reason == "not-faster")
         or (candidate and fits and shortcut and reason == "shortcut")
         or (candidate and backend == "gpu" and reason == "budget")
+        or (candidate and fits and not shortcut and reason in ("small", "idle", "pressure", "unobserved"))
     )
 
 
