@@ -31,6 +31,7 @@ class Session:
         events=None,
         observe=None,
         verified_result=False,
+        min_candidate_bytes=0,
     ):
         if (
             type(backend) is not str or backend not in MAX_SECONDS
@@ -64,6 +65,7 @@ class Session:
             observer=self._event if events is not None else None,
             observe=observe,
             verified_result=verified_result,
+            min_candidate_bytes=min_candidate_bytes,
         )
 
     def _event(self, rec):
@@ -124,6 +126,8 @@ class Session:
             "batch_wait_ms": self.router.batch_wait_ms,
             "verified": sum(x["route"] == "verified" for x in rows),
             "fallbacks": sum("fallback" in x for x in rows),
+            "discarded": sum(x.get("stage") == "post-dispatch" for x in rows),
+            "vetoed": sum(x.get("stage") == "pre-dispatch" for x in rows),
             "failed": failed,
             "starts": w.starts,
             "uploads": w.uploads,

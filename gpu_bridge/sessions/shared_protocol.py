@@ -122,15 +122,20 @@ def _valid_receipt(job, result, row):
     if row["route"] != "cpu":
         return False
     if reason == "fallback":
-        return (eligible and row.keys() == fields | {"fallback"}
-                and type(row["fallback"]) is str and bool(row["fallback"]))
+        return (eligible and row.keys() in (fields | {"fallback"}, fields | {"fallback", "stage"})
+                and type(row["fallback"]) is str and bool(row["fallback"])
+                and ("stage" not in row or (row["stage"] == "post-dispatch"
+                     and row["fallback"] in ("idle", "pressure", "unobserved"))))
+    if reason in ("idle", "pressure", "unobserved"):
+        return (candidate and fits and not shortcut and row.keys() == fields | {"stage"}
+                and row["stage"] == "pre-dispatch")
     return row.keys() == fields and (
         reason in ("reused", "stopped", "fault")
         or (reason == "native-only" and not candidate)
         or (eligible and reason == "not-faster")
         or (candidate and fits and shortcut and reason == "shortcut")
         or (candidate and backend == "gpu" and reason == "budget")
-        or (candidate and fits and not shortcut and reason in ("small", "idle", "pressure", "unobserved"))
+        or (candidate and fits and not shortcut and reason == "small")
     )
 
 
@@ -271,6 +276,16 @@ def _fits_last(reply, backend, slots, last):
         return False
     if "fallback" in last and (type(last["fallback"]) is not str or not last["fallback"]):
         return False
+    if "stage" in last:
+        if last["stage"] == "post-dispatch":
+            if (last.get("reason") != "fallback" or last.get("fallback") not in
+                    ("idle", "pressure", "unobserved") or reply.get("discarded", 1) < 1):
+                return False
+        elif last["stage"] == "pre-dispatch":
+            if last.get("reason") not in ("idle", "pressure", "unobserved") or reply.get("vetoed", 1) < 1:
+                return False
+        else:
+            return False
     if not _valid_batch(last):
         return False
     if "cold" in last and type(last["cold"]) is not bool:
@@ -353,8 +368,13 @@ def _valid_history(reply, backend):
         if not _unsigned(reply["p95_total_ns"]) or total == 0:
             return False
 
-    if not all(_unsigned(reply.get(key, 0)) for key in ("verified", "fallbacks")):
+    if not all(_unsigned(reply.get(key, 0)) for key in ("verified", "fallbacks", "discarded", "vetoed")):
         return False
+    if reply.get("discarded", 0) > reply.get("fallbacks", 0):
+        return False
+    if "vetoed" in reply and "reasons" in reply:
+        if reply["vetoed"] != sum(reply["reasons"].get(k, 0) for k in ("idle", "pressure", "unobserved")):
+            return False
     if "reasons" in reply:
         reasons = reply["reasons"]
         wins = sum(reasons.get(key, 0) for key in _VERIFIED_REASONS)

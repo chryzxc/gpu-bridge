@@ -24,6 +24,10 @@ is a separate experimental entry point, not used by the service templates. It
 requires the same inherited private listener and activation variables as the CPU
 worker. The supervisor must provide an independent external five-second watchdog
 covering the entire process and comply with every condition in [trial.md](trial.md).
+The supervisor also passes a separate read-only pipe as descriptor 4, retaining
+its write end. A byte, EOF or read failure cancels the session independently of
+socket handler capacity. This cooperative cancellation channel does not replace
+the external watchdog. Missing or invalid descriptor 4 prevents lab startup.
 The flag records consent; it is not approval. Do not use the existing deployed
 service or the controlled local check for this candidate. A separately approved
 disposable lab, exact device binding and independent hardware qualification are
@@ -41,6 +45,10 @@ an independent CPU result before it can be returned; there is no unchecked
 promotion. `route: verified` reports a matching candidate, while `route: cpu` and
 the reason identify a veto or fallback. CPU verification is always performed;
 no CPU savings or physical speedup is implied.
+Pressure veto receipts mark `stage: pre-dispatch` and increment `vetoed`;
+results discarded after dispatch use `reason: fallback`, the pressure reason
+in `fallback`, and `stage: post-dispatch`, incrementing both `fallbacks` and
+`discarded`. Counts refer to completed operations, not device batches.
 
 For hosted CPU rehearsal only, select `--backend pocl --approved-lab` and omit
 the device. It uses CPU OpenCL, not GPU pressure telemetry or physical evidence.

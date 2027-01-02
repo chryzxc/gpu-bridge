@@ -267,9 +267,11 @@ class Router:
         observer=None,
         observe=None,
         verified_result=False,
+        min_candidate_bytes=0,
     ):
         self.observer = observer
         self.observe, self.verified_result = observe, verified_result
+        self.min_candidate_bytes = min_candidate_bytes
         self.fits, self.fault = fits, fault
         self.cancelled, self.end = cancelled, end
         self.retain = retain
@@ -388,12 +390,15 @@ class Router:
         # Known answers neither consume a dispatch nor train a timing bucket.
         if is_shortcut(j, result):
             return "shortcut"
+        if len(j.data) < self.min_candidate_bytes:
+            return "small"
         if self.observe is not None:
-            if len(j.data) < 65536:
-                return "small"
             from gpu_bridge.routing.adaptive import admission
             veto = admission(self.observe, selected_bytes + j.device_bytes)
             if veto is not None:
+                if self.engine is not None:
+                    self.failed = True
+                    self._release()
                 return veto
         if self.policy.use(j, cpu_ns=cpu_ns):
             return "qualified"
@@ -429,6 +434,8 @@ class Router:
             else:
                 reason = self._reason(j, selected_bytes, result, cpu_ns=cpu)
             record["reason"] = reason
+            if reason in ("idle", "pressure", "unobserved"):
+                record["stage"] = "pre-dispatch"
             if reason in ("qualified", "calibration"):
                 pending.append((j, f, result, record, stamp))
                 selected_bytes += j.device_bytes
@@ -455,7 +462,7 @@ class Router:
                 if veto is not None:
                     self.failed = True
                     self._release()
-                    self._native_batch(pending, veto)
+                    self._native_batch(pending, veto, stage="pre-dispatch")
                     return
             actual = self.engine.run([t[0] for t in pending])
             if not exact(actual, [t[2] for t in pending]):
@@ -467,8 +474,20 @@ class Router:
                 if veto is not None:
                     self.failed = True
                     self._release()
-                    self._native_batch(pending, veto)
+                    self._native_batch(pending, "fallback", fallback=veto,
+                                       stage="post-dispatch")
                     return
+            if self._stopped():
+                raise TimeoutError("stopped after pressure check")
+            if self.fault is not None and self.fault.is_set():
+                raise RuntimeError("worker fault after pressure check")
+            # Worker.check revalidates process liveness, telemetry age and
+            # the worker deadline after potentially blocking observation.
+            check = getattr(self.engine, "check", None)
+            if check is not None:
+                check()
+            if self._stopped() or (self.fault is not None and self.fault.is_set()):
+                raise RuntimeError("worker stopped after pressure check")
             elapsed = perf_counter_ns() - start
         except Exception as exc:  # noqa: BLE001 - fail closed on backend errors
             stopped = self._stopped()

@@ -32,11 +32,22 @@ class LabSocket(unittest.TestCase):
                 path.chmod(0o600)
                 listener.listen(8)
                 fd = listener.fileno()
-                activate = ACTIVATE.replace("[sys.executable, '-B', '-m', sys.argv[2]]", "[sys.executable, '-B', '-m', sys.argv[2], '--backend', 'pocl', '--approved-lab']")
+                read_fd, write_fd = os.pipe()
+                activate = ACTIVATE.replace("os.dup2(int(sys.argv[1]), 3)",
+                    "a, b = os.dup(int(sys.argv[1])), os.dup(int(sys.argv[3]))\n"
+                    "os.dup2(a, 3)\nos.dup2(b, 4)\nos.set_inheritable(4, True)")
+                activate = activate.replace("[sys.executable, '-B', '-m', sys.argv[2]]", "[sys.executable, '-B', '-m', sys.argv[2], '--backend', 'pocl', '--approved-lab']")
                 with subprocess.Popen([sys.executable, '-B', '-c', activate, str(fd),
-                                       'gpu_bridge.sessions.lab_service'],
-                                      pass_fds=(fd,), env=env) as worker:
+                                       'gpu_bridge.sessions.lab_service', str(read_fd)],
+                                      pass_fds=(fd, read_fd), env=env) as worker:
+                    os.close(read_fd)
                     try:
+                        small = exchange(str(path), {'op': 'sum', 'data': '01' * 65535,
+                                                     'receipt': True})
+                        self.assertEqual(small['result'], 65535)
+                        self.assertEqual((small['receipt']['route'], small['receipt']['reason']),
+                                         ('cpu', 'small'))
+                        self.assertEqual(exchange(str(path), {'status': True})['starts'], 0)
                         request = {'op': 'search', 'data': '61' * 65536,
                                    'keys': ['6161'], 'receipt': True}
                         row = exchange(str(path), request)
@@ -50,6 +61,7 @@ class LabSocket(unittest.TestCase):
                         exchange(str(path), {'stop': True})
                         self.assertEqual(worker.wait(timeout=4), 0)
                     finally:
+                        os.close(write_fd)
                         if worker.poll() is None:
                             worker.kill()
                             worker.wait(timeout=4)

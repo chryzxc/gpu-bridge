@@ -28,9 +28,9 @@ def main():
     def create():
         return Session(args.backend, approved=True, device=args.device,
                        seconds=4 if args.backend == 'gpu' else 60,
-                       observe=observe(), verified_result=True)
+                       observe=observe(), verified_result=True, min_candidate_bytes=65536)
 
-    return activated(create)
+    return activated(create, cancel_fd=4)
 
 
 if __name__ == '__main__':
